@@ -2,7 +2,8 @@ Subject: net: shape the phone's interfaces with CAKE
 
 Set up CAKE for uploads and downloads on the Wi-Fi and mobile data interfaces
 whenever Android connects them to a network. The limit is 200 Mbit/s in each
-direction unless autoshape.rate_mbit says otherwise.
+direction unless autoshape.rate_mbit says otherwise. The other options are those
+of the router mode of https://github.com/galpt/cake-sqm-setup.
 
 Changed by Galih Tama in December 2026.
 
@@ -35,7 +36,7 @@ Changed by Galih Tama in December 2026.
 +#endif
 --- a/net/sched/autoshape.c
 +++ b/net/sched/autoshape.c
-@@ -0,0 +1,290 @@
+@@ -0,0 +1,328 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Shape the uploads and downloads of the phone's network interfaces with CAKE.
@@ -58,6 +59,7 @@ Changed by Galih Tama in December 2026.
 +#include <linux/if_ether.h>
 +#include <linux/module.h>
 +#include <linux/netdevice.h>
++#include <linux/sizes.h>
 +#include <linux/slab.h>
 +#include <linux/socket.h>
 +#include <linux/workqueue.h>
@@ -168,7 +170,46 @@ Changed by Galih Tama in December 2026.
 +	return -EMSGSIZE;
 +}
 +
-+/* tc qdisc replace dev NAME root cake bandwidth RATE [ingress] */
++/* The options of the router mode of https://github.com/galpt/cake-sqm-setup, as
++ * tc writes them:
++ *
++ *   uploads:   internet diffserv4 conservative dual-srchost split-gso nat nowash
++ *              memlimit 32mb
++ *   downloads: ingress, and dual-dsthost in place of dual-srchost
++ *
++ * When the phone shares its connection, dual-srchost and dual-dsthost with nat
++ * give each device behind it an equal share.
++ */
++static int autoshape_put_cake_options(struct sk_buff *msg, u64 rate, bool ingress)
++{
++	const struct {
++		int type;
++		u32 value;
++	} options[] = {
++		{ TCA_CAKE_RTT,			100 * USEC_PER_MSEC },
++		{ TCA_CAKE_TARGET,		5 * USEC_PER_MSEC },
++		{ TCA_CAKE_DIFFSERV_MODE,	CAKE_DIFFSERV_DIFFSERV4 },
++		{ TCA_CAKE_ATM,			CAKE_ATM_ATM },
++		{ TCA_CAKE_OVERHEAD,		48 },
++		{ TCA_CAKE_FLOW_MODE,		ingress ? CAKE_FLOW_DUAL_DST :
++							  CAKE_FLOW_DUAL_SRC },
++		{ TCA_CAKE_SPLIT_GSO,		1 },
++		{ TCA_CAKE_NAT,			1 },
++		{ TCA_CAKE_WASH,		0 },
++		{ TCA_CAKE_MEMORY,		SZ_32M },
++		{ TCA_CAKE_INGRESS,		ingress },
++	};
++	int i;
++
++	if (nla_put_u64_64bit(msg, TCA_CAKE_BASE_RATE64, rate, TCA_CAKE_PAD))
++		return -EMSGSIZE;
++	for (i = 0; i < ARRAY_SIZE(options); i++)
++		if (nla_put_u32(msg, options[i].type, options[i].value))
++			return -EMSGSIZE;
++	return 0;
++}
++
++/* tc qdisc replace dev NAME root cake bandwidth RATE OPTIONS */
 +static int autoshape_add_cake(struct socket *sock, const char *name, u64 rate,
 +			      bool ingress)
 +{
@@ -187,9 +228,7 @@ Changed by Galih Tama in December 2026.
 +	if (nla_put_string(msg, TCA_KIND, "cake"))
 +		goto too_long;
 +	opt = nla_nest_start(msg, TCA_OPTIONS);
-+	if (!opt ||
-+	    nla_put_u64_64bit(msg, TCA_CAKE_BASE_RATE64, rate, TCA_CAKE_PAD) ||
-+	    nla_put_u32(msg, TCA_CAKE_INGRESS, ingress))
++	if (!opt || autoshape_put_cake_options(msg, rate, ingress))
 +		goto too_long;
 +	nla_nest_end(msg, opt);
 +	return autoshape_send(sock, msg);

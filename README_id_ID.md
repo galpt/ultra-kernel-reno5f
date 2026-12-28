@@ -53,8 +53,8 @@ Ponsel mengirim empat unggahan sekaligus ke sebuah komputer melalui Wi-Fi, semen
 | | Sebelumnya | Kernel ini |
 |---|---|---|
 | Median penundaan, menganggur | 28 ms | 29 ms |
-| Median penundaan selama mengunggah | 894–1.034 ms | 32–64 ms |
-| Kecepatan unggah | 24–36 Mbit/s | 26–52 Mbit/s |
+| Median penundaan selama mengunggah | 894–1.034 ms | 37–69 ms |
+| Kecepatan unggah | 24–36 Mbit/s | 61–70 Mbit/s |
 
 Kecepatan Wi-Fi berubah-ubah di antara pengukuran, sehingga perbedaan kecepatan tidak dapat dianggap sebagai hasil dari kernel. Data seluler tidak diukur.
 
@@ -152,6 +152,15 @@ Sebuah berkas startup pada ponsel memilih BIC, dan karena itulah BIC ditiadakan 
 
 CAKE memisahkan antrean setiap koneksi, mendahulukan koneksi dengan lalu lintas kecil, dan menjaga antrean tetap pendek. CAKE juga memiliki pembatas (*shaper*), yang membatasi lalu lintas pada kecepatan tetap.
 
+Opsinya sama dengan mode router pada [cake-sqm-setup](https://github.com/galpt/cake-sqm-setup), dengan batas 200 Mbit/s:
+
+| Arah | Opsi |
+|---|---|
+| Unggahan | `internet diffserv4 conservative dual-srchost split-gso nat nowash memlimit 32mb` |
+| Unduhan | `ingress internet diffserv4 conservative dual-dsthost split-gso nat nowash memlimit 32mb` |
+
+Dengan `diffserv4`, paket yang ditandai sebagai lalu lintas suara, video, atau latar belakang dipisahkan, dan semua paket lain, seperti paket VPN, diperlakukan sebagai *best effort*. Ketika ponsel membagikan koneksinya sebagai hotspot, `dual-srchost` dan `dual-dsthost` bersama `nat` membaginya secara merata di antara perangkat, berapa pun jumlah koneksi setiap perangkat. Lalu lintas VPN sudah terenkripsi sebelum sampai ke CAKE, sehingga dihitung sebagai satu koneksi.
+
 Android menambahkan *queueing discipline* *clsact* pada sebuah antarmuka ketika antarmuka itu tersambung ke jaringan, dan kernel menganggapnya sebagai tanda untuk memasang CAKE pada antarmuka Wi-Fi dan data seluler. Unggahan melewati CAKE pada antarmuka itu sendiri, dan unduhan melewati antarmuka virtual yang namanya diawali `dl-`. Hal ini terjadi lagi setiap kali ponsel tersambung ke jaringan, sehingga tidak ada yang perlu diulang setelah ponsel dimulai ulang.
 
 ### Kyber
@@ -224,7 +233,7 @@ Alur kerja tersebut juga melampirkan `ultra-kernel-reno5f-source.tar.xz`, yang d
 ## Keterbatasan
 
 - Kernel ini baru dijalankan pada satu ponsel.
-- Koneksi yang lebih cepat dari 200 Mbit/s diperlambat hingga batas ini. Pada koneksi yang lebih lambat, paket menunggu di luar ponsel, misalnya di router, tempat CAKE tidak dapat mengurutkannya.
+- Koneksi yang lebih cepat dari 200 Mbit/s diperlambat hingga batas ini. Opsi `conservative` menghitung lebih banyak bita untuk setiap paket daripada yang dikirim, sehingga sekitar 85% dari batas tersebut tersisa untuk data. Pada koneksi yang lebih lambat, paket menunggu di luar ponsel, misalnya di router, tempat CAKE tidak dapat mengurutkannya.
 - BBR v3 melambat ketika lebih dari sekitar 2% paket hilang, sehingga unggahan pada sinyal yang buruk dapat lebih lambat daripada dengan BBR versi pertama.
 - Ketika sebuah program berat mulai menggambar, program lain dapat menunggu cip grafis selama 0,2–0,3 detik satu kali, karena program berat itu baru memperoleh prioritas rendah mulai dari pekerjaan berikutnya.
 - Cara OPPO mengutamakan permintaan penyimpanan dari aplikasi tertentu sebagian besar ditulis untuk sistem permintaan yang lebih lama, dan pengaruhnya mungkin berkurang dengan Kyber.

@@ -53,8 +53,8 @@ The phone sent four uploads at once to a computer over Wi-Fi, while the delay of
 | | Before | This kernel |
 |---|---|---|
 | Median delay, idle | 28 ms | 29 ms |
-| Median delay during the uploads | 894–1,034 ms | 32–64 ms |
-| Upload speed | 24–36 Mbit/s | 26–52 Mbit/s |
+| Median delay during the uploads | 894–1,034 ms | 37–69 ms |
+| Upload speed | 24–36 Mbit/s | 61–70 Mbit/s |
 
 The speed of Wi-Fi varied between the measurements, so the difference in speed cannot be credited to the kernel. Mobile data was not measured.
 
@@ -152,6 +152,15 @@ A startup file of the phone selects BIC, which is why BIC is left out of the ker
 
 CAKE keeps the queue of each connection apart, lets connections with little traffic go first, and keeps the queues short. It includes a shaper, which limits the traffic to a fixed speed.
 
+The options are those of the router mode of [cake-sqm-setup](https://github.com/galpt/cake-sqm-setup), with a limit of 200 Mbit/s:
+
+| Direction | Options |
+|---|---|
+| Uploads | `internet diffserv4 conservative dual-srchost split-gso nat nowash memlimit 32mb` |
+| Downloads | `ingress internet diffserv4 conservative dual-dsthost split-gso nat nowash memlimit 32mb` |
+
+With `diffserv4`, packets that are marked as voice, video or background traffic are kept apart, and all others, such as those of a VPN, are treated as best effort. When the phone shares its connection as a hotspot, `dual-srchost` and `dual-dsthost` together with `nat` divide it evenly between the devices, whatever number of connections each of them has. The traffic of a VPN is encrypted before it reaches CAKE, so it counts as a single connection.
+
 Android adds a *clsact* queueing discipline to an interface when it joins a network, and the kernel takes this as the signal to set up CAKE on Wi-Fi and mobile data interfaces. Uploads pass through CAKE on the interface itself, and downloads through a virtual interface whose name starts with `dl-`. This happens again whenever the phone joins a network, so nothing has to be repeated after a restart.
 
 ### Kyber
@@ -224,7 +233,7 @@ The workflow also attaches `ultra-kernel-reno5f-source.tar.xz`, which `source-ar
 ## Limitations
 
 - The kernel has only been started on a single phone.
-- A connection that is faster than 200 Mbit/s is slowed down to this limit. On a slower one, packets wait outside of the phone, for example in the router, where CAKE cannot sort them.
+- A connection that is faster than 200 Mbit/s is slowed down to this limit. The option `conservative` counts more bytes for each packet than are sent, so about 85% of the limit is left for data. On a slower one, packets wait outside of the phone, for example in the router, where CAKE cannot sort them.
 - BBR v3 slows down when more than about 2% of the packets are lost, so uploads on a poor signal can be slower than with the first version of BBR.
 - When a heavy program starts to draw, others can wait for the graphics chip for 0.2–0.3 seconds once, because it only receives low priority from its next job on.
 - The way in which OPPO favours the storage requests of certain apps was mostly written for the older request system, and may have less effect with Kyber.
