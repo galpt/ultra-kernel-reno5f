@@ -1,0 +1,382 @@
+Subject: net: shape the phone's interfaces with CAKE
+
+Set up CAKE for uploads and downloads on the Wi-Fi and mobile data interfaces
+whenever Android connects them to a network. The limit is 200 Mbit/s in each
+direction unless autoshape.rate_mbit says otherwise.
+
+Changed by Galih Tama in December 2026.
+
+--- a/arch/arm64/configs/k79v1_64_defconfig
++++ b/arch/arm64/configs/k79v1_64_defconfig
+@@ -75,6 +75,8 @@
+ CONFIG_TCP_CONG_BBR=y
+ CONFIG_DEFAULT_BBR=y
+ CONFIG_NET_SCH_FQ_CODEL=y
++CONFIG_NET_SCH_CAKE=y
++CONFIG_NET_SCH_AUTOSHAPE=y
+ CONFIG_NET_SCH_DEFAULT=y
+ CONFIG_DEFAULT_FQ_CODEL=y
+ CONFIG_NETFILTER_XT_TARGET_CHECKSUM=m
+--- a/include/net/autoshape.h
++++ b/include/net/autoshape.h
+@@ -0,0 +1,13 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef __NET_AUTOSHAPE_H
++#define __NET_AUTOSHAPE_H
++
++struct net_device;
++
++#ifdef CONFIG_NET_SCH_AUTOSHAPE
++void autoshape_clsact_added(const struct net_device *dev);
++#else
++static inline void autoshape_clsact_added(const struct net_device *dev) { }
++#endif
++
++#endif
+--- a/net/sched/autoshape.c
++++ b/net/sched/autoshape.c
+@@ -0,0 +1,290 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Shape the uploads and downloads of the phone's network interfaces with CAKE.
++ *
++ * Android adds a clsact qdisc to an interface when it joins a network, and
++ * expects to be the one that does. That is the signal to set up the shapers:
++ *
++ *   uploads:   CAKE becomes the root qdisc of the interface.
++ *   downloads: a filter on clsact sends every packet through an IFB interface,
++ *              whose root qdisc is CAKE. The filter has a late priority, so
++ *              the filters of Android run first. It goes away with clsact.
++ *
++ * The requests are the ones that ip and tc send, from a kernel socket. They
++ * are made with the credentials of the process that added clsact, because the
++ * security policy of Android lets that one change the network, not kworkers.
++ *
++ * Copyright (c) 2026 Galih Tama
++ */
++#include <linux/cred.h>
++#include <linux/if_ether.h>
++#include <linux/module.h>
++#include <linux/netdevice.h>
++#include <linux/slab.h>
++#include <linux/socket.h>
++#include <linux/workqueue.h>
++#include <linux/tc_act/tc_mirred.h>
++#include <net/autoshape.h>
++#include <net/net_namespace.h>
++#include <net/netlink.h>
++#include <net/pkt_cls.h>
++#include <net/pkt_sched.h>
++
++#define AUTOSHAPE_HANDLE	TC_H_MAKE(0xca0e0000, 0)
++#define AUTOSHAPE_FILTER_PRIO	0xc000
++#define AUTOSHAPE_IFB_PREFIX	"dl-"
++
++static unsigned int rate_mbit __read_mostly = 200;
++module_param(rate_mbit, uint, 0644);
++MODULE_PARM_DESC(rate_mbit, "Limit in Mbit/s for each direction, 0 for no shaping; used when an interface joins a network");
++
++static const char * const autoshape_prefixes[] = { "wlan", "ccmni" };
++
++struct autoshape_work {
++	struct work_struct work;
++	const struct cred *cred;
++	char name[IFNAMSIZ];
++};
++
++static struct sk_buff *autoshape_request(int type, int flags, const void *header,
++					 int len)
++{
++	struct sk_buff *msg = nlmsg_new(NLMSG_GOODSIZE, GFP_KERNEL);
++	struct nlmsghdr *nlh;
++
++	if (!msg)
++		return NULL;
++	nlh = nlmsg_put(msg, 0, 0, type, len, NLM_F_REQUEST | NLM_F_ACK | flags);
++	if (!nlh) {
++		nlmsg_free(msg);
++		return NULL;
++	}
++	memcpy(nlmsg_data(nlh), header, len);
++	return msg;
++}
++
++/* Send a request, free it, and return the answer of rtnetlink. */
++static int autoshape_send(struct socket *sock, struct sk_buff *msg)
++{
++	struct sockaddr_nl kernel = { .nl_family = AF_NETLINK };
++	struct msghdr hdr = { .msg_name = &kernel, .msg_namelen = sizeof(kernel) };
++	struct {
++		struct nlmsghdr nlh;
++		struct nlmsgerr err;
++	} answer;
++	struct kvec vec;
++	int ret;
++
++	nlmsg_end(msg, nlmsg_hdr(msg));
++	vec.iov_base = msg->data;
++	vec.iov_len = msg->len;
++	ret = kernel_sendmsg(sock, &hdr, &vec, 1, msg->len);
++	nlmsg_free(msg);
++	if (ret < 0)
++		return ret;
++
++	memset(&hdr, 0, sizeof(hdr));
++	vec.iov_base = &answer;
++	vec.iov_len = sizeof(answer);
++	ret = kernel_recvmsg(sock, &hdr, &vec, 1, sizeof(answer), MSG_DONTWAIT);
++	if (ret < 0)
++		return ret;
++	if (ret < sizeof(answer) || answer.nlh.nlmsg_type != NLMSG_ERROR)
++		return -EPROTO;
++	return answer.err.error;
++}
++
++static int autoshape_ifindex(const char *name)
++{
++	struct net_device *dev;
++	int ifindex = 0;
++
++	rcu_read_lock();
++	dev = dev_get_by_name_rcu(&init_net, name);
++	if (dev)
++		ifindex = dev->ifindex;
++	rcu_read_unlock();
++	return ifindex;
++}
++
++/* ip link add NAME up type ifb; an interface that exists is only set up. */
++static int autoshape_add_ifb(struct socket *sock, const char *name)
++{
++	struct ifinfomsg ifi = { .ifi_flags = IFF_UP, .ifi_change = IFF_UP };
++	struct sk_buff *msg;
++	struct nlattr *info;
++
++	msg = autoshape_request(RTM_NEWLINK, NLM_F_CREATE, &ifi, sizeof(ifi));
++	if (!msg)
++		return -ENOMEM;
++	if (nla_put_string(msg, IFLA_IFNAME, name))
++		goto too_long;
++	info = nla_nest_start(msg, IFLA_LINKINFO);
++	if (!info || nla_put_string(msg, IFLA_INFO_KIND, "ifb"))
++		goto too_long;
++	nla_nest_end(msg, info);
++	return autoshape_send(sock, msg);
++
++too_long:
++	nlmsg_free(msg);
++	return -EMSGSIZE;
++}
++
++/* tc qdisc replace dev NAME root cake bandwidth RATE [ingress] */
++static int autoshape_add_cake(struct socket *sock, const char *name, u64 rate,
++			      bool ingress)
++{
++	struct tcmsg tcm = {
++		.tcm_ifindex	= autoshape_ifindex(name),
++		.tcm_parent	= TC_H_ROOT,
++		.tcm_handle	= AUTOSHAPE_HANDLE,
++	};
++	struct sk_buff *msg;
++	struct nlattr *opt;
++
++	msg = autoshape_request(RTM_NEWQDISC, NLM_F_CREATE | NLM_F_REPLACE, &tcm,
++				sizeof(tcm));
++	if (!msg)
++		return -ENOMEM;
++	if (nla_put_string(msg, TCA_KIND, "cake"))
++		goto too_long;
++	opt = nla_nest_start(msg, TCA_OPTIONS);
++	if (!opt ||
++	    nla_put_u64_64bit(msg, TCA_CAKE_BASE_RATE64, rate, TCA_CAKE_PAD) ||
++	    nla_put_u32(msg, TCA_CAKE_INGRESS, ingress))
++		goto too_long;
++	nla_nest_end(msg, opt);
++	return autoshape_send(sock, msg);
++
++too_long:
++	nlmsg_free(msg);
++	return -EMSGSIZE;
++}
++
++/* tc filter add dev NAME ingress prio PRIO protocol all u32 match u32 0 0 \
++ *	action mirred egress redirect dev IFB
++ */
++static int autoshape_add_redirect(struct socket *sock, const char *name,
++				  const char *ifb)
++{
++	struct tcmsg tcm = {
++		.tcm_ifindex	= autoshape_ifindex(name),
++		.tcm_parent	= TC_H_MAKE(TC_H_CLSACT, TC_H_MIN_INGRESS),
++		.tcm_info	= TC_H_MAKE(AUTOSHAPE_FILTER_PRIO << 16,
++					    htons(ETH_P_ALL)),
++	};
++	struct tc_mirred mirred = {
++		.action		= TC_ACT_STOLEN,
++		.eaction	= TCA_EGRESS_REDIR,
++		.ifindex	= autoshape_ifindex(ifb),
++	};
++	struct {
++		struct tc_u32_sel sel;
++		struct tc_u32_key key;
++	} any = { .sel = { .flags = TC_U32_TERMINAL, .nkeys = 1 } };
++	struct nlattr *opt, *acts, *act, *act_opt;
++	struct sk_buff *msg;
++
++	msg = autoshape_request(RTM_NEWTFILTER, NLM_F_CREATE | NLM_F_EXCL, &tcm,
++				sizeof(tcm));
++	if (!msg)
++		return -ENOMEM;
++	if (nla_put_string(msg, TCA_KIND, "u32"))
++		goto too_long;
++	opt = nla_nest_start(msg, TCA_OPTIONS);
++	if (!opt || nla_put(msg, TCA_U32_SEL, sizeof(any), &any))
++		goto too_long;
++	acts = nla_nest_start(msg, TCA_U32_ACT);
++	if (!acts)
++		goto too_long;
++	act = nla_nest_start(msg, 1);
++	if (!act || nla_put_string(msg, TCA_ACT_KIND, "mirred"))
++		goto too_long;
++	act_opt = nla_nest_start(msg, TCA_ACT_OPTIONS);
++	if (!act_opt || nla_put(msg, TCA_MIRRED_PARMS, sizeof(mirred), &mirred))
++		goto too_long;
++	nla_nest_end(msg, act_opt);
++	nla_nest_end(msg, act);
++	nla_nest_end(msg, acts);
++	nla_nest_end(msg, opt);
++	return autoshape_send(sock, msg);
++
++too_long:
++	nlmsg_free(msg);
++	return -EMSGSIZE;
++}
++
++static int autoshape_setup(struct socket *sock, const char *name, u64 rate)
++{
++	char ifb[IFNAMSIZ];
++	int err;
++
++	if (snprintf(ifb, sizeof(ifb), AUTOSHAPE_IFB_PREFIX "%s", name) >=
++	    sizeof(ifb))
++		return -ENAMETOOLONG;
++
++	err = autoshape_add_cake(sock, name, rate, false);
++	if (err)
++		return err;
++	err = autoshape_add_ifb(sock, ifb);
++	if (err)
++		return err;
++	err = autoshape_add_cake(sock, ifb, rate, true);
++	if (err)
++		return err;
++	return autoshape_add_redirect(sock, name, ifb);
++}
++
++static void autoshape_work_fn(struct work_struct *work)
++{
++	struct autoshape_work *w = container_of(work, struct autoshape_work, work);
++	unsigned int mbit = READ_ONCE(rate_mbit);
++	const struct cred *old_cred;
++	struct socket *sock;
++	int err;
++
++	old_cred = override_creds(w->cred);
++	err = sock_create_kern(&init_net, AF_NETLINK, SOCK_RAW, NETLINK_ROUTE,
++			       &sock);
++	if (!err) {
++		err = autoshape_setup(sock, w->name, mbit * 125000ULL);
++		sock_release(sock);
++	}
++	revert_creds(old_cred);
++	if (err)
++		pr_warn("autoshape: %s: error %d\n", w->name, err);
++	else
++		pr_info("autoshape: %s: %u Mbit/s in each direction\n", w->name,
++			mbit);
++	put_cred(w->cred);
++	kfree(w);
++}
++
++static bool autoshape_wants(const struct net_device *dev)
++{
++	int i;
++
++	if (!net_eq(dev_net(dev), &init_net))
++		return false;
++	for (i = 0; i < ARRAY_SIZE(autoshape_prefixes); i++)
++		if (!strncmp(dev->name, autoshape_prefixes[i],
++			     strlen(autoshape_prefixes[i])))
++			return true;
++	return false;
++}
++
++/* Called with the RTNL lock held, which the requests need as well. */
++void autoshape_clsact_added(const struct net_device *dev)
++{
++	struct autoshape_work *w;
++
++	if (!READ_ONCE(rate_mbit) || !autoshape_wants(dev))
++		return;
++	w = kmalloc(sizeof(*w), GFP_KERNEL);
++	if (!w)
++		return;
++	INIT_WORK(&w->work, autoshape_work_fn);
++	w->cred = get_current_cred();
++	strlcpy(w->name, dev->name, sizeof(w->name));
++	schedule_work(&w->work);
++}
+--- a/net/sched/Kconfig
++++ b/net/sched/Kconfig
+@@ -319,6 +319,19 @@
+ 
+ 	  If unsure, say N.
+ 
++config NET_SCH_AUTOSHAPE
++	bool "Shape the phone's network interfaces with CAKE automatically"
++	depends on NET_SCH_CAKE=y && NET_SCH_INGRESS=y && IFB=y
++	depends on NET_ACT_MIRRED=y && NET_CLS_U32=y
++	help
++	  Say Y here to limit uploads and downloads with CAKE on the Wi-Fi and
++	  mobile data interfaces whenever Android connects them to a network.
++	  The limit is autoshape.rate_mbit on the kernel command line, or
++	  /sys/module/autoshape/parameters/rate_mbit. A limit of 0 turns the
++	  shaping off.
++
++	  If unsure, say N.
++
+ config NET_SCH_FQ
+ 	tristate "Fair Queue"
+ 	help
+--- a/net/sched/Makefile
++++ b/net/sched/Makefile
+@@ -52,6 +52,7 @@
+ obj-$(CONFIG_NET_SCH_CODEL)	+= sch_codel.o
+ obj-$(CONFIG_NET_SCH_FQ_CODEL)	+= sch_fq_codel.o
+ obj-$(CONFIG_NET_SCH_CAKE)	+= sch_cake.o
++obj-$(CONFIG_NET_SCH_AUTOSHAPE)	+= autoshape.o
+ obj-$(CONFIG_NET_SCH_FQ)	+= sch_fq.o
+ obj-$(CONFIG_NET_SCH_HHF)	+= sch_hhf.o
+ obj-$(CONFIG_NET_SCH_PIE)	+= sch_pie.o
+--- a/net/sched/sch_ingress.c
++++ b/net/sched/sch_ingress.c
+@@ -14,6 +14,7 @@
+ #include <linux/skbuff.h>
+ #include <linux/rtnetlink.h>
+ 
++#include <net/autoshape.h>
+ #include <net/netlink.h>
+ #include <net/pkt_sched.h>
+ #include <net/pkt_cls.h>
+@@ -235,7 +236,10 @@
+ 	q->egress_block_info.chain_head_change = clsact_chain_head_change;
+ 	q->egress_block_info.chain_head_change_priv = &q->miniqp_egress;
+ 
+-	return tcf_block_get_ext(&q->egress_block, sch, &q->egress_block_info, extack);
++	err = tcf_block_get_ext(&q->egress_block, sch, &q->egress_block_info, extack);
++	if (!err)
++		autoshape_clsact_added(dev);
++	return err;
+ }
+ 
+ static void clsact_destroy(struct Qdisc *sch)

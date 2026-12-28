@@ -1,0 +1,74 @@
+Subject: scsi: ufs: use blk-mq and Kyber
+
+Let the flash storage use blk-mq, which supports runtime power management
+now, and start it with the Kyber I/O scheduler.
+
+Changed by Galih Tama in December 2026.
+
+--- a/block/blk-mq-debugfs.c
++++ b/block/blk-mq-debugfs.c
+@@ -253,6 +253,7 @@
+ 	HCTX_FLAG_NAME(SHOULD_MERGE),
+ 	HCTX_FLAG_NAME(TAG_SHARED),
+ 	HCTX_FLAG_NAME(SG_MERGE),
++	HCTX_FLAG_NAME(KYBER),
+ 	HCTX_FLAG_NAME(BLOCKING),
+ 	HCTX_FLAG_NAME(NO_SCHED),
+ };
+--- a/block/elevator.c
++++ b/block/elevator.c
+@@ -1006,7 +1006,7 @@
+  */
+ int elevator_init_mq(struct request_queue *q)
+ {
+-	struct elevator_type *e;
++	struct elevator_type *e = NULL;
+ 	int err = 0;
+ 
+ 	if (q->nr_hw_queues != 1)
+@@ -1017,7 +1017,10 @@
+ 	if (unlikely(q->elevator))
+ 		goto out;
+ 
+-	e = elevator_get(q, "mq-deadline", false);
++	if (q->tag_set->flags & BLK_MQ_F_KYBER)
++		e = elevator_get(q, "kyber", false);
++	if (!e)
++		e = elevator_get(q, "mq-deadline", false);
+ 	if (!e)
+ 		goto out;
+ 
+--- a/drivers/scsi/ufs/ufshcd.c
++++ b/drivers/scsi/ufs/ufshcd.c
+@@ -9602,11 +9602,7 @@
+ 		goto out_error;
+ 	}
+ 
+-	/*
+-	 * Do not use blk-mq at this time because blk-mq does not support
+-	 * runtime pm.
+-	 */
+-	host->use_blk_mq = false;
++	host->use_blk_mq = true;
+ 
+ 	hba = shost_priv(host);
+ 	hba->host = host;
+@@ -9746,6 +9742,7 @@
+ 		dev_err(hba->dev, "scsi_add_host failed\n");
+ 		goto exit_gating;
+ 	}
++	host->tag_set.flags |= BLK_MQ_F_KYBER;
+ 
+ 	/* Reset the attached device */
+ 	ufshcd_vops_device_reset(hba);
+--- a/include/linux/blk-mq.h
++++ b/include/linux/blk-mq.h
+@@ -187,6 +187,8 @@
+ 	BLK_MQ_F_SHOULD_MERGE	= 1 << 0,
+ 	BLK_MQ_F_TAG_SHARED	= 1 << 1,
+ 	BLK_MQ_F_SG_MERGE	= 1 << 2,
++	/* start with the Kyber I/O scheduler if it is available */
++	BLK_MQ_F_KYBER		= 1 << 3,
+ 	BLK_MQ_F_BLOCKING	= 1 << 5,
+ 	BLK_MQ_F_NO_SCHED	= 1 << 6,
+ 	BLK_MQ_F_ALLOC_POLICY_START_BIT = 8,

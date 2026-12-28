@@ -1,0 +1,97 @@
+The device tree of the phone sets tp_exit_suspend_support, which the published
+source does not know. The kernel that OPPO ships then leaves the touch panel as
+it is, when the bus fails while touch points are read as the screen turns off.
+It does not send the panel the commands for suspend, which would fail too.
+
+Changed by Galih Tama in December 2026.
+
+diff -urN a/vendor/oplus/kernel/touchpanel/oplus_touchscreen/touchpanel_common_driver.c b/vendor/oplus/kernel/touchpanel/oplus_touchscreen/touchpanel_common_driver.c
+--- a/vendor/oplus/kernel/touchpanel/oplus_touchscreen/touchpanel_common_driver.c
++++ b/vendor/oplus/kernel/touchpanel/oplus_touchscreen/touchpanel_common_driver.c
+@@ -848,8 +848,10 @@
+ 
+     memset(points, 0, sizeof(points));
+ 
++	ts->reading_points = true;
+ 	if (!ts->enable_point_auto_change) {
+ 	    obj_attention = ts->ts_ops->get_touch_points(ts->chip_data, points, ts->max_num);
++	    ts->reading_points = false;
+ 	    if (obj_attention == -EINVAL) {
+ 		    TPD_INFO("Invalid points, ignore..\n");
+ 		    return;
+@@ -859,6 +861,7 @@
+ 			    points,
+ 			    ts->max_num,
+ 			    &ts->resolution_info);
++	    ts->reading_points = false;
+ 	    if (obj_attention == -EINVAL) {
+ 		    TPD_INFO("Invalid points, ignore..\n");
+ 		    return;
+@@ -6584,6 +6587,7 @@
+ 	ts->thermal_detect_support = of_property_read_bool(np, "thermal_detect_support");
+ 	ts->pen_support             = of_property_read_bool(np, "pen_support");
+ 	ts->snr_read_support = of_property_read_bool(np, "snr_read_support");
++	ts->tp_exit_suspend_support = of_property_read_bool(np, "tp_exit_suspend_support");
+ 	ts->exception_upload_support = of_property_read_bool(np, "exception_upload_support");
+ 	rc = of_property_read_u32(np, "smooth_level", &val);
+     if (rc) {
+@@ -7874,6 +7878,9 @@
+         goto NO_NEED_SUSPEND;
+     }
+ 
++    ts->points_read_failed = false;
++    ts->suspending = true;
++
+     if (ts->health_monitor_v2_support) {
+         reset_healthinfo_time_counter(&start_time);
+     }
+@@ -7907,6 +7914,14 @@
+     tp_btnkey_release(ts);
+     tp_touch_release(ts);
+ 
++    if (ts->points_read_failed) {
++        TPD_INFO("%s: i2c transfer timeout when handling touch event, exit suspend.\n", __func__);
++        if (ts->health_monitor_v2_support) {
++            tp_healthinfo_report(&ts->monitor_data_v2, HEALTH_REPORT, "i2c_timeout");
++        }
++        goto EXIT;
++    }
++
+     //step4:cancel esd test
+     if (ts->esd_handle_support) {
+         esd_handle_switch(&ts->esd_info, false);
+@@ -7994,6 +8009,7 @@
+ 		}
+ 	}
+ 
++    ts->suspending = false;
+     mutex_unlock(&ts->mutex);
+ 
+ NO_NEED_SUSPEND:
+diff -urN a/vendor/oplus/kernel/touchpanel/oplus_touchscreen/touchpanel_common.h b/vendor/oplus/kernel/touchpanel/oplus_touchscreen/touchpanel_common.h
+--- a/vendor/oplus/kernel/touchpanel/oplus_touchscreen/touchpanel_common.h
++++ b/vendor/oplus/kernel/touchpanel/oplus_touchscreen/touchpanel_common.h
+@@ -842,6 +842,10 @@
+ 	bool hall_status;                                    /*control state of hall status*/
+ 	bool load_fw_failed;
+ 	bool snr_read_support;                              /*feature to support reading snr data*/
++	bool tp_exit_suspend_support;                       /*skip the suspend operations when the bus fails as they start*/
++	bool suspending;                                    /*suspend flow in progress*/
++	bool reading_points;                                /*touch points being read from the ic*/
++	bool points_read_failed;                            /*reading the touch points failed as suspend started*/
+ 	tp_bus_type bus_type;                                 /* tp bus type*/
+ 	uint32_t single_optimized_time;                    /*single touch optimized time*/
+ 	uint32_t total_operate_times;                      /*record total touch down and up count*/
+diff -urN a/vendor/oplus/kernel/touchpanel/oplus_touchscreen/util_interface/touch_interfaces.c b/vendor/oplus/kernel/touchpanel/oplus_touchscreen/util_interface/touch_interfaces.c
+--- a/vendor/oplus/kernel/touchpanel/oplus_touchscreen/util_interface/touch_interfaces.c
++++ b/vendor/oplus/kernel/touchpanel/oplus_touchscreen/util_interface/touch_interfaces.c
+@@ -226,6 +226,9 @@
+     if (retry == MAX_I2C_RETRY_TIME) {
+         TPD_INFO("%s: I2C read over retry limit\n", __func__);
+         retval = -EIO;
++        if (ts->tp_exit_suspend_support && ts->suspending && ts->reading_points) {
++            ts->points_read_failed = true;
++        }
+         if (ts->health_monitor_v2_support) {
+ 			ts->monitor_data_v2.bus_buf = msg[0].buf;
+ 			ts->monitor_data_v2.bus_len = msg[0].len;

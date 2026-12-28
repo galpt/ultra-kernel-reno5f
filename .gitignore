@@ -1,0 +1,5 @@
+# Sources, toolchain and output of build.sh
+/work/
+# Build outputs
+/dist/
+*.gz

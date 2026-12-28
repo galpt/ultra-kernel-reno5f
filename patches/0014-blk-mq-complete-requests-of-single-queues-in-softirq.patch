@@ -1,0 +1,50 @@
+Subject: blk-mq: complete requests of single queues in softirq
+
+Port of commit 36e765392e48 ("blk-mq: complete req in softirq context in case
+of single queue"). The UFS driver reports finished requests with a lock held
+that the completion can need as well.
+
+Changed by Galih Tama in December 2026.
+
+--- a/block/blk-mq.c
++++ b/block/blk-mq.c
+@@ -575,6 +575,17 @@
+ 	if (rq->internal_tag != -1)
+ 		blk_mq_sched_completed_request(rq);
+ 
++	/*
++	 * A controller with a single queue mostly has a single interrupt, which
++	 * is handled on one CPU, often with a lock of the driver held. Complete
++	 * its requests in softirq context, to keep the interrupt short and to
++	 * let the completion take that lock.
++	 */
++	if (rq->q->nr_hw_queues == 1) {
++		__blk_complete_request(rq);
++		return;
++	}
++
+ 	if (!test_bit(QUEUE_FLAG_SAME_COMP, &rq->q->queue_flags)) {
+ 		rq->q->softirq_done_fn(rq);
+ 		return;
+--- a/block/blk-softirq.c
++++ b/block/blk-softirq.c
+@@ -97,8 +97,8 @@
+ 
+ void __blk_complete_request(struct request *req)
+ {
+-	int ccpu, cpu;
+ 	struct request_queue *q = req->q;
++	int cpu, ccpu = q->mq_ops ? req->mq_ctx->cpu : req->cpu;
+ 	unsigned long flags;
+ 	bool shared = false;
+ 
+@@ -110,8 +110,7 @@
+ 	/*
+ 	 * Select completion CPU
+ 	 */
+-	if (req->cpu != -1) {
+-		ccpu = req->cpu;
++	if (test_bit(QUEUE_FLAG_SAME_COMP, &q->queue_flags) && ccpu != -1) {
+ 		if (!test_bit(QUEUE_FLAG_SAME_FORCE, &q->queue_flags))
+ 			shared = cpus_share_cache(cpu, ccpu);
+ 	} else

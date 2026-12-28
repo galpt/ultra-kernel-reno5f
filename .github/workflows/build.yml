@@ -1,0 +1,103 @@
+name: Build kernel
+
+# Builds the Linux 4.19.191 kernel of the OPPO Reno5 F (CPH2217) with the
+# patches of this repository, then attaches it to a DRAFT release together with
+# its complete source. The draft is never public until it has been booted and
+# confirmed on a real phone, and then published by hand.
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Check out this repository
+        uses: actions/checkout@v4
+
+      - name: Free up disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android \
+            /usr/local/.ghcup /opt/hostedtoolcache/CodeQL || true
+          sudo docker image prune --all --force || true
+          df -h /
+
+      - name: Install kernel build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential bc bison flex cpio curl git kmod libelf-dev \
+            libssl-dev openssl patch python3 rsync xz-utils
+
+      - name: Build
+        run: ./build.sh "${GITHUB_WORKSPACE}/work"
+
+      - name: Collect artifacts and checksums
+        run: |
+          umask 022
+          OUT="${GITHUB_WORKSPACE}/work/out"
+          mkdir -p dist
+          cp "$OUT/arch/arm64/boot/Image.gz" dist/
+          cp "$OUT/.config" dist/build.config
+          cp "$OUT/Module.symvers" dist/
+          # Record exactly what was built from.
+          {
+            echo "Linux version:  $(cat "$OUT/include/config/kernel.release")"
+            for s in kernel modules modules-mt6765; do
+              echo "OPPO $s commit: $(cat "work/src/$s.commit")"
+            done
+            echo "Compiler:       $(work/clang/bin/clang --version | head -n1)"
+            echo "Patches (sha256):"
+            sha256sum patches/*.patch patches/vendor/*.patch
+          } > dist/BUILD_INFO.txt
+          cp LICENSE dist/
+          ./source-archive.sh "${GITHUB_WORKSPACE}/work" \
+            dist/ultra-kernel-reno5f-source.tar.xz
+          ( cd dist && sha256sum ./* > SHA256SUMS )
+          echo "listing:"; ls -l dist
+          cat dist/BUILD_INFO.txt dist/SHA256SUMS
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel
+          path: dist/*
+
+      - name: Create draft release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          name: ${{ github.ref_name }}
+          tag_name: ${{ github.ref_name }}
+          body: |
+            Linux 4.19.191 with the flow CPU scheduler, BBR v3, CAKE, Kyber and
+            fair sharing of the graphics chip, for the
+            **OPPO Reno5 F (CPH2217, MT6779)** only.
+
+            `Image.gz` is a bare kernel image and cannot be flashed as it is.
+
+            Once this kernel is installed, updates of the phone's firmware,
+            ColorOS, should be avoided. An update can replace the kernel with
+            OPPO's original one. The first line of `/proc/self/sched_flow` shows
+            whether this kernel is still there, since the file does not exist
+            with OPPO's kernel.
+
+            The kernel is licensed under the GNU General Public License,
+            version 2, which is attached as `LICENSE`. Its complete source is
+            `ultra-kernel-reno5f-source.tar.xz`, and running `build.sh` in it
+            builds the kernel.
+
+            See the README for what was verified, and for the limitations.
+
+            The attached kernel is compiled from source code that was tested on a
+            real OPPO Reno5 F before it was tagged for release. While this release
+            is a draft, only a final check of the attached files is left.
+          files: dist/*

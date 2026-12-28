@@ -1,0 +1,4074 @@
+Subject: sched/fair: decide like scx_flow 5.3.19
+
+Let the fair class decide as the default mode of scx_flow 5.3.19 does. It is
+on from boot, and writing 0 to kernel.sched_flow hands all tasks back to CFS.
+
+Changed by Galih Tama in December 2026.
+
+diff -urN a/arch/arm64/configs/k79v1_64_defconfig b/arch/arm64/configs/k79v1_64_defconfig
+--- a/arch/arm64/configs/k79v1_64_defconfig
++++ b/arch/arm64/configs/k79v1_64_defconfig
+@@ -674,6 +674,7 @@
+ 
+ #ifdef OPLUS_FEATURE_SCHED_ASSIST
+ CONFIG_SCHED_WALT=y
++CONFIG_SCHED_FLOW=y
+ #CONFIG_OPLUS_FEATURE_SCHED_SPREAD=y
+ #endif /* OPLUS_FEATURE_SCHED_ASSIST */
+ #ifdef OPLUS_FEATURE_WIFI_CAPCENTER
+diff -urN a/fs/proc/base.c b/fs/proc/base.c
+--- a/fs/proc/base.c
++++ b/fs/proc/base.c
+@@ -3043,6 +3043,9 @@
+ #ifdef CONFIG_SCHED_INFO
+ 	ONE("schedstat",  S_IRUGO, proc_pid_schedstat),
+ #endif
++#ifdef CONFIG_SCHED_FLOW
++	ONE("sched_flow", S_IRUGO, proc_pid_sched_flow),
++#endif
+ #ifdef CONFIG_LATENCYTOP
+ 	REG("latency",  S_IRUGO, proc_lstats_operations),
+ #endif
+diff -urN a/include/linux/sched/debug.h b/include/linux/sched/debug.h
+--- a/include/linux/sched/debug.h
++++ b/include/linux/sched/debug.h
+@@ -41,6 +41,13 @@
+ extern void proc_sched_set_task(struct task_struct *p);
+ #endif
+ 
++#ifdef CONFIG_SCHED_FLOW
++struct pid;
++struct seq_file;
++extern int proc_pid_sched_flow(struct seq_file *m, struct pid_namespace *ns,
++			       struct pid *pid, struct task_struct *task);
++#endif
++
+ /* Attach to any functions which should be ignored in wchan output. */
+ #define __sched		__attribute__((__section__(".sched.text")))
+ 
+diff -urN a/include/linux/sched.h b/include/linux/sched.h
+--- a/include/linux/sched.h
++++ b/include/linux/sched.h
+@@ -529,6 +529,40 @@
+ 	ANDROID_KABI_RESERVE(4);
+ };
+ 
++#ifdef CONFIG_SCHED_FLOW
++struct flow_queue;
++
++/*
++ * What flow knows of a task, see kernel/sched/flow.h. All times are in
++ * nanoseconds and all rates in Hz.
++ */
++struct sched_flow_entity {
++	u64				vtime;		/* virtual time it is charged */
++	u64				deadline;	/* what it is queued by */
++	u64				burst;		/* CPU time since it woke up */
++	u64				burst_avg;	/* average of that per wakeup */
++	u64				run_start;	/* sum_exec_runtime at its last start */
++	u64				wake_clk;	/* when it last woke up a task */
++	u64				sleep_clk;	/* when it last went to sleep */
++	u64				due;		/* when it should run, 0 once it ran */
++	u32				wake_hz;	/* how often it wakes up tasks */
++	u32				sleep_hz;	/* how often it goes to sleep */
++	u32				slice;		/* what is left of its slice */
++	u32				yield_used;	/* burst forgiven since it woke up */
++	u32				lat_cri;	/* latency criticality */
++	u32				lat_cri_waker;	/* that of its last waker, until scored */
++	u32				lat_cri_wakee;	/* that of its last wakee, until scored */
++	u32				flags;		/* FLOW_F_* */
++	int				pinned_cpu;	/* CPU that counts it as waiting */
++	int				holding_cpu;	/* CPU that moves it, -1 if none */
++	int				target_cpu;	/* where it is sent, -1 if nowhere */
++	int				move_flags;	/* how it is put there */
++	struct flow_queue		*queue;
++	struct rb_node			node;		/* in @queue */
++	struct list_head		list;		/* in a list of a CPU */
++};
++#endif
++
+ struct sched_rt_entity {
+ 	struct list_head		run_list;
+ 	unsigned long			timeout;
+@@ -1507,6 +1541,15 @@
+ 	 * New fields for task_struct should be added above here, so that
+ 	 * they are included in the randomized portion of task_struct.
+ 	 */
++
++	/*
++	 * Behind the fields that modules use and hidden from the symbol
++	 * versions, so that modules built without it still fit.
++	 */
++#if defined(CONFIG_SCHED_FLOW) && !defined(__GENKSYMS__)
++	struct sched_flow_entity	flow;
++#endif
++
+ 	randomized_struct_fields_end
+ 
+ 	/* CPU-specific state of this task: */
+diff -urN a/init/Kconfig b/init/Kconfig
+--- a/init/Kconfig
++++ b/init/Kconfig
+@@ -1130,6 +1130,27 @@
+ 
+ 	  If unsure, say N here.
+ 
++config SCHED_FLOW
++	bool "Latency criticality for the fair class"
++	depends on SMP && HIGH_RES_TIMERS
++	help
++	  This option lets the fair class decide as the default mode of
++	  scx_flow 5.3.19 does. Tasks that sleep often, wake up others often
++	  and run briefly are taken as latency critical. They get an idle CPU
++	  or that of a less critical task as they wake up, and wait ordered by
++	  a virtual deadline otherwise. Where the CPUs differ in capacity,
++	  such tasks go to the fastest ones first and those that compute for
++	  long to the slowest.
++
++	  It is on from boot. Writing 0 to /proc/sys/kernel/sched_flow moves
++	  all tasks back to CFS, and writing 1 returns them.
++	  /proc/sys/kernel/sched_flow_stats shows what has been decided, and
++	  so does /proc/self/sched_flow, which Android apps can read too.
++
++	  While it is on, the shares and the bandwidth limits of cgroups have
++	  no effect, and the load of fair tasks is not tracked. The schedutil
++	  governor runs a CPU at full speed while it has such tasks instead.
++
+ config SCHED_AUTOGROUP
+ 	bool "Automatic process group scheduling"
+ 	select CGROUPS
+diff -urN a/kernel/sched/core.c b/kernel/sched/core.c
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -2648,7 +2648,12 @@
+ 	struct rq_flags rf;
+ 
+ #if defined(CONFIG_SMP)
+-	if (sched_feat(TTWU_QUEUE) && !cpus_share_cache(smp_processor_id(), cpu)) {
++	/*
++	 * Flow puts a task on the CPU that it chose for the wakeup and learns
++	 * from who wakes up whom, which takes a wakeup that is not put off.
++	 */
++	if (!(flow_enabled() && p->sched_class == &fair_sched_class) &&
++	    sched_feat(TTWU_QUEUE) && !cpus_share_cache(smp_processor_id(), cpu)) {
+ 		sched_clock_cpu(cpu); /* Sync clocks across CPUs */
+ 		ttwu_queue_remote(p, cpu, wake_flags);
+ 		return;
+@@ -3014,6 +3019,7 @@
+ 	p->last_sleep_ts	=  0;
+ 	walt_init_new_task_load(p);
+ #endif /* defined(OPLUS_FEATURE_SCHED_ASSIST) && defined(CONFIG_SCHED_WALT) */
++	flow_init_task(p);
+ 	RB_CLEAR_NODE(&p->dl.rb_node);
+ 	init_dl_task_timer(&p->dl);
+ 	init_dl_inactive_task_timer(&p->dl);
+@@ -4421,6 +4427,7 @@
+ 	prev->enqueue_time = rq->clock;
+ #endif /* OPLUS_FEATURE_SCHED_ASSIST */
+ 	next = pick_next_task(rq, prev, &rf);
++	flow_schedule_tail(rq, next);
+ #if defined(OPLUS_FEATURE_SCHED_ASSIST) && defined(CONFIG_SCHED_WALT)
+ 	wallclock = walt_ktime_clock();
+ #endif /* defined(OPLUS_FEATURE_SCHED_ASSIST) && defined(CONFIG_SCHED_WALT) */
+diff -urN a/kernel/sched/cpufreq_schedutil.c b/kernel/sched/cpufreq_schedutil.c
+--- a/kernel/sched/cpufreq_schedutil.c
++++ b/kernel/sched/cpufreq_schedutil.c
+@@ -580,7 +580,8 @@
+ #else
+ 	unsigned long util = cpu_util_freq(sg_cpu->cpu);
+ #endif
+-	unsigned long util_cfs = util - cpu_util_rt(rq);
++	unsigned long util_cfs = flow_enabled() ? flow_perf(sg_cpu->cpu) :
++						 util - cpu_util_rt(rq);
+ 	unsigned long max = arch_scale_cpu_capacity(NULL, sg_cpu->cpu);
+ 
+ 	sg_cpu->max = max;
+diff -urN a/kernel/sched/extension/eas_plus.c b/kernel/sched/extension/eas_plus.c
+--- a/kernel/sched/extension/eas_plus.c
++++ b/kernel/sched/extension/eas_plus.c
+@@ -1230,6 +1230,9 @@
+ 		if ((atomic_fetch_or(NOHZ_BALANCE_KICK, nohz_flags(cpu)) &
+ 			NOHZ_BALANCE_KICK) != NOHZ_BALANCE_KICK)
+ 			smp_send_reschedule(cpu);
++		/* Flow only sends tasks to a CPU that went idle since. */
++		if (flow_enabled())
++			resched_cpu(cpu);
+ 	}
+ 
+ out:
+diff -urN a/kernel/sched/fair.c b/kernel/sched/fair.c
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -835,6 +835,9 @@
+ 	long cpu_scale = arch_scale_cpu_capacity(NULL, cpu_of(rq_of(cfs_rq)));
+ 	long cap = (long)(cpu_scale - cfs_rq->avg.util_avg) / 2;
+ 
++	if (flow_enabled())
++		return;
++
+ 	if (cap > 0) {
+ 		if (cfs_rq->avg.util_avg != 0) {
+ 			sa->util_avg  = cfs_rq->avg.util_avg * se->load.weight;
+@@ -930,6 +933,11 @@
+ 
+ static void update_curr_fair(struct rq *rq)
+ {
++	if (flow_enabled()) {
++		flow_update_curr(rq);
++		return;
++	}
++
+ 	update_curr(cfs_rq_of(&rq->curr->se));
+ }
+ 
+@@ -3045,6 +3053,13 @@
+ 	struct load_weight *load = &se->load;
+ 	unsigned long weight = scale_load(sched_prio_to_weight[prio]);
+ 
++	if (flow_enabled()) {
++		se->runnable_weight = weight;
++		update_load_set(load, weight);
++		load->inv_weight = sched_prio_to_wmult[prio];
++		return;
++	}
++
+ 	reweight_entity(cfs_rq, se, weight, weight);
+ 	load->inv_weight = sched_prio_to_wmult[prio];
+ }
+@@ -5457,6 +5472,8 @@
+ static inline void update_overutilized_status(struct rq *rq) { }
+ #endif
+ 
++#include "flow.h"
++
+ /*
+  * The enqueue_task method is called before nr_running is
+  * increased. Here we update the fair scheduling stats and
+@@ -5469,6 +5486,11 @@
+ 	struct sched_entity *se = &p->se;
+ 	int task_new = !(flags & ENQUEUE_WAKEUP);
+ 
++	if (flow_enabled()) {
++		flow_enqueue_task(rq, p, flags);
++		return;
++	}
++
+ 	/*
+ 	 * The code below (indirectly) updates schedutil which looks at
+ 	 * the cfs_rq utilization to select a frequency.
+@@ -5595,6 +5617,11 @@
+ 	struct sched_entity *se = &p->se;
+ 	int task_sleep = flags & DEQUEUE_SLEEP;
+ 
++	if (flow_enabled()) {
++		flow_dequeue_task(rq, p, flags);
++		return;
++	}
++
+ 	/*
+ 	 * The code below (indirectly) updates schedutil which looks at
+ 	 * the cfs_rq utilization to select a frequency.
+@@ -8072,6 +8099,9 @@
+ 	int result = 0;
+ 	int cpu;
+ 
++	if (flow_enabled())
++		return flow_select_cpu(p, prev_cpu, sd_flag, wake_flags);
++
+ 	result = SELECT_TASK_RQ_FAIR(p, prev_cpu, sd_flag, wake_flags,
+ 		sibling_count_hint);
+ #ifdef CONFIG_MTK_SCHED_CPU_PREFER
+@@ -8105,6 +8135,9 @@
+  */
+ static void migrate_task_rq_fair(struct task_struct *p, int new_cpu)
+ {
++	if (flow_enabled())
++		return;
++
+ 	/*
+ 	 * As blocked tasks retain absolute vruntime the migration needs to
+ 	 * deal with this by subtracting the old and adding the new
+@@ -8162,6 +8195,9 @@
+ 
+ static void task_dead_fair(struct task_struct *p)
+ {
++	if (flow_enabled())
++		return;
++
+ 	remove_entity_load_avg(&p->se);
+ }
+ #endif /* CONFIG_SMP */
+@@ -8259,6 +8295,9 @@
+ 	int scale = cfs_rq->nr_running >= sched_nr_latency;
+ 	int next_buddy_marked = 0;
+ 
++	if (flow_enabled())
++		return;
++
+ 	if (unlikely(se == pse))
+ 		return;
+ 
+@@ -8355,6 +8394,9 @@
+ 	struct task_struct *p;
+ 	int new_tasks;
+ 
++	if (flow_enabled())
++		return flow_pick_next(rq, prev, rf);
++
+ again:
+ 	if (!cfs_rq->nr_running)
+ 		goto idle;
+@@ -8499,6 +8541,11 @@
+ 	struct sched_entity *se = &prev->se;
+ 	struct cfs_rq *cfs_rq;
+ 
++	if (flow_enabled()) {
++		flow_put_prev(rq, prev);
++		return;
++	}
++
+ 	for_each_sched_entity(se) {
+ 		cfs_rq = cfs_rq_of(se);
+ 		put_prev_entity(cfs_rq, se);
+@@ -8516,6 +8563,11 @@
+ 	struct cfs_rq *cfs_rq = task_cfs_rq(curr);
+ 	struct sched_entity *se = &curr->se;
+ 
++	if (flow_enabled()) {
++		flow_yield(rq);
++		return;
++	}
++
+ 	/*
+ 	 * Are we the only task in the tree?
+ 	 */
+@@ -8545,6 +8597,10 @@
+ {
+ 	struct sched_entity *se = &p->se;
+ 
++	/* Only KVM asks for a yield to a given task, and flow does not support it. */
++	if (flow_enabled())
++		return false;
++
+ 	/* throttled hierarchies are not runnable */
+ 	if (!se->on_rq || throttled_hierarchy(cfs_rq_of(se)))
+ 		return false;
+@@ -11829,6 +11885,10 @@
+  */
+ void trigger_load_balance(struct rq *rq)
+ {
++	/* The queues of flow are shared, so there is nothing to balance. */
++	if (flow_enabled())
++		return;
++
+ 	/* Don't need to rebalance while attached to NULL domain */
+ 	if (unlikely(on_null_domain(rq)) || cpu_isolated(cpu_of(rq)))
+ 		return;
+@@ -11852,6 +11912,9 @@
+ 
+ 	/* Ensure any throttled groups are reachable by pick_next_task */
+ 	unthrottle_offline_cfs_rqs(rq);
++
++	if (flow_enabled())
++		flow_rq_offline(rq);
+ }
+ 
+ #if defined(OPLUS_FEATURE_SCHED_ASSIST) && defined(CONFIG_SCHED_WALT)
+@@ -12014,12 +12077,15 @@
+ 			heavy_task += 1;
+ 	}
+ 
+-	if (heavy_task < HEAVY_TASK_NUM && set_uclamp) {
++	/* Flow moves such tasks itself, which ends what was set up for that. */
++	if ((flow_enabled() || heavy_task < HEAVY_TASK_NUM) && set_uclamp) {
+ 		wr = &task_rotate_reset_uclamp_works;
+ 		if (wr) {
+ 			queue_work_on(cpu, system_highpri_wq, &wr->w);
+ 		}
+ 	}
++	if (flow_enabled())
++		return;
+ #if defined(OPLUS_FEATURE_SCHED_ASSIST) && defined(CONFIG_SCHED_WALT)
+ 	if (rq->misfit_task_load || (sysctl_sched_assist_enabled && (sysctl_slide_boost_enabled || sched_assist_scene(SA_LAUNCHER_SI)) && is_heavy_ux_task(p) && ux_task_misfit(p, cpu))) {
+ #else
+@@ -12074,6 +12140,11 @@
+ 	struct cfs_rq *cfs_rq;
+ 	struct sched_entity *se = &curr->se;
+ 
++	if (flow_enabled()) {
++		flow_task_tick(rq, curr);
++		return;
++	}
++
+ 	for_each_sched_entity(se) {
+ 		cfs_rq = cfs_rq_of(se);
+ 		entity_tick(cfs_rq, se, queued);
+@@ -12098,6 +12169,9 @@
+ 	struct rq *rq = this_rq();
+ 	struct rq_flags rf;
+ 
++	if (flow_enabled())
++		return;
++
+ 	rq_lock(rq, &rf);
+ 	update_rq_clock(rq);
+ 
+@@ -12129,6 +12203,9 @@
+ static void
+ prio_changed_fair(struct rq *rq, struct task_struct *p, int oldprio)
+ {
++	if (flow_enabled())
++		return;
++
+ 	if (!task_on_rq_queued(p))
+ 		return;
+ 
+@@ -12263,11 +12340,19 @@
+ 
+ static void switched_from_fair(struct rq *rq, struct task_struct *p)
+ {
++	if (flow_enabled())
++		return;
++
+ 	detach_task_cfs_rq(p);
+ }
+ 
+ static void switched_to_fair(struct rq *rq, struct task_struct *p)
+ {
++	if (flow_enabled()) {
++		flow_forget_load(p);
++		return;
++	}
++
+ 	attach_task_cfs_rq(p);
+ 
+ 	if (task_on_rq_queued(p)) {
+@@ -12292,6 +12377,11 @@
+ {
+ 	struct sched_entity *se = &rq->curr->se;
+ 
++	if (flow_enabled()) {
++		flow_set_next(rq, rq->curr, false);
++		return;
++	}
++
+ 	for_each_sched_entity(se) {
+ 		struct cfs_rq *cfs_rq = cfs_rq_of(se);
+ 
+@@ -12324,6 +12414,11 @@
+ 
+ static void task_move_group_fair(struct task_struct *p)
+ {
++	if (flow_enabled()) {
++		task_set_group_fair(p);
++		return;
++	}
++
+ 	detach_task_cfs_rq(p);
+ 	set_task_rq(p, task_cpu(p));
+ 
+@@ -12548,6 +12643,14 @@
+ 	return rr_interval;
+ }
+ 
++#ifdef CONFIG_SCHED_FLOW
++static void task_woken_fair(struct rq *rq, struct task_struct *p)
++{
++	if (flow_enabled())
++		flow_run_deferred(rq);
++}
++#endif
++
+ /*
+  * All the scheduling class methods:
+  */
+@@ -12566,6 +12669,9 @@
+ #ifdef CONFIG_SMP
+ 	.select_task_rq		= select_task_rq_fair,
+ 	.migrate_task_rq	= migrate_task_rq_fair,
++#ifdef CONFIG_SCHED_FLOW
++	.task_woken		= task_woken_fair,
++#endif
+ 
+ 	.rq_online		= rq_online_fair,
+ 	.rq_offline		= rq_offline_fair,
+@@ -12643,4 +12749,5 @@
+ #endif
+ #endif /* SMP */
+ 
++	flow_init();
+ }
+diff -urN a/kernel/sched/flow_calc.h b/kernel/sched/flow_calc.h
+--- a/kernel/sched/flow_calc.h
++++ b/kernel/sched/flow_calc.h
+@@ -0,0 +1,412 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * The formulas of flow, see flow.h.
++ *
++ * These are the rules of the default mode of scx_flow 5.3.19 in numbers: how
++ * a task is scored, what its CPU time costs, when it is due, how long its
++ * slice is and who may take its CPU. They work on struct sched_flow_entity
++ * and on plain values, and know nothing of runqueues or locks. Each gives the
++ * same result as the original for every input. The divisions only use 64 bits
++ * where the values need them, as 32-bit machines have to do those in
++ * software.
++ *
++ * Copyright (c) 2026 Galih Tama <galpt@v.recipes>
++ */
++#ifndef _KERNEL_SCHED_FLOW_CALC_H
++#define _KERNEL_SCHED_FLOW_CALC_H
++
++#define FLOW_SLICE_MIN_NS	(500 * NSEC_PER_USEC)
++#define FLOW_SLICE_MAX_NS	(5 * NSEC_PER_MSEC)
++#define FLOW_SLICE_BOOST_NS	(20 * NSEC_PER_MSEC)
++
++/* What the slices of a CPU and of the tasks waiting for it add up to. */
++#define FLOW_BUDGET_NS		(10 * NSEC_PER_MSEC)
++
++/* CPU time per wakeup that sched_yield() may take off the burst of a task. */
++#define FLOW_YIELD_CREDIT_NS	FLOW_SLICE_BOOST_NS
++
++/* How far the virtual time of a task may trail or lead the clock. */
++#define FLOW_VTIME_LAG_NS	FLOW_SLICE_MAX_NS
++
++/* Burst length beyond which the deadline offset stops growing. */
++#define FLOW_BURST_MAX_NS	(500 * NSEC_PER_MSEC)
++
++/* Burst length from which a task no longer counts as running briefly. */
++#define FLOW_RUNTIME_MAX_NS	(100 * FLOW_BUDGET_NS)
++
++/* Highest event rate that counts in a score, one per 10 us. */
++#define FLOW_RATE_MAX_HZ	100000U
++
++#define FLOW_PERIOD_NS		(10 * NSEC_PER_MSEC)
++
++/*
++ * The shortest wait a queued task is allowed. A running task gives way to one
++ * due before it once it had a minimum slice, at the next check, so a shorter
++ * wait would count the normal turnover of a busy CPU as a miss.
++ */
++#define FLOW_WAIT_MIN_NS	(2 * FLOW_SLICE_MIN_NS)
++
++/*
++ * The most CPU time of one grant to a kernel thread, the share of a CPU that
++ * all grants together may take, one part in FLOW_GRANT_SHARE, and how far the
++ * budget may run ahead of now.
++ */
++#define FLOW_GRANT_NS		(100 * NSEC_PER_USEC)
++#define FLOW_GRANT_SHARE	10
++#define FLOW_GRANT_BURST_NS	(4 * NSEC_PER_MSEC)
++
++#define FLOW_WEIGHT_DFLT	100U
++#define FLOW_WEIGHT_MAX		10000U
++
++/* A task that runs in shorter bursts and sleeps at least this often. */
++#define FLOW_SLEEPER_BURST_NS	FLOW_SLICE_MAX_NS
++#define FLOW_SLEEPER_HZ		20
++
++/* A CPU is of the same kind as one that is faster by up to an eighth. */
++#define FLOW_KIND_TOLERANCE	8
++
++/* sched_flow_entity::flags */
++#define FLOW_F_SYNC		0x01	/* the waker is about to sleep */
++#define FLOW_F_IRQ		0x02	/* woken up by an interrupt */
++#define FLOW_F_GAVE_WAY		0x04	/* gave way in sched_yield() */
++#define FLOW_F_MOVED_BACK	0x08	/* moved back in its queue once */
++#define FLOW_F_GRANTED		0x10	/* runs on a grant to a kernel thread */
++#define FLOW_F_DIRECT		0x20	/* the wakeup found a CPU for it */
++#define FLOW_F_TAKES_OVER	0x40	/* and that CPU runs another task */
++#define FLOW_F_IMMED		0x80	/* must run at once, or is queued again */
++#define FLOW_F_BACK		0x100	/* being handed back for that reason */
++#define FLOW_F_SEARCHED		0x200	/* the wakeup found no idle CPU */
++
++/* Binary logarithm, rounded down, and zero for zero. */
++static inline u32 flow_log2(u64 v)
++{
++	return fls64(v | 1) - 1;
++}
++
++/* ---- Averages ---------------------------------------------------------- */
++
++/* Moving average with a gain of 1/8. A zero sample changes nothing. */
++static inline u64 flow_average(u64 old, u64 sample)
++{
++	if (!sample)
++		return old;
++	if (!old)
++		return sample;
++	return old - (old >> 3) + (sample >> 3);
++}
++
++/* How often per second something happens that takes @interval, not zero. */
++static inline u32 flow_rate(u64 interval)
++{
++	return interval > NSEC_PER_SEC ? 0 : (u32)NSEC_PER_SEC / (u32)interval;
++}
++
++/*
++ * An event that last happened at @clk happens again at @now: take the time
++ * between the two into its rate @hz. The first event only starts the clock.
++ */
++static inline void flow_note_event(u64 *clk, u32 *hz, u64 now)
++{
++	if (*clk && time_after64(now, *clk)) {
++		u32 rate = flow_rate(now - *clk);
++
++		*hz = *hz ? *hz - (*hz >> 3) + (rate >> 3) : rate;
++	}
++	*clk = now;
++}
++
++/* The burst that @f ran since it woke up is complete, as it sleeps @now. */
++static inline void flow_end_burst(struct sched_flow_entity *f, u64 now)
++{
++	f->burst_avg = flow_average(f->burst_avg, f->burst);
++	flow_note_event(&f->sleep_clk, &f->sleep_hz, now);
++}
++
++static inline void flow_restart_burst(struct sched_flow_entity *f)
++{
++	f->burst = 0;
++	f->yield_used = 0;
++}
++
++/* The average burst, or what the task already ran if that is longer. */
++static inline u64 flow_expected_burst(const struct sched_flow_entity *f)
++{
++	return max(f->burst_avg, f->burst);
++}
++
++/* ---- Work -------------------------------------------------------------- */
++
++/*
++ * @ns of CPU time on a CPU of the capacity @cap, as the time that the fastest
++ * CPU would take for the same work. A task on a slow CPU is then charged for
++ * what it got done there.
++ */
++static inline u64 flow_work_on(u32 cap, u64 ns)
++{
++	return cap == SCHED_CAPACITY_SCALE ? ns : ns * cap / SCHED_CAPACITY_SCALE;
++}
++
++/* The CPU time that a CPU of the capacity @cap takes for @work. */
++static inline u64 flow_time_on(u32 cap, u64 work)
++{
++	return cap == SCHED_CAPACITY_SCALE ? work : div_u64(work * SCHED_CAPACITY_SCALE, cap);
++}
++
++/* What the raw capacity @raw is when that of the fastest CPU, @max, is scaled. */
++static inline u32 flow_scale_capacity(unsigned long raw, unsigned long max)
++{
++	return max_t(u64, div64_ul((u64)raw * SCHED_CAPACITY_SCALE, max), 1);
++}
++
++/*
++ * Given CPUs in the order of their capacity, fastest first: the capacity of the
++ * kind that the CPU of @cap belongs to, when @kind is that of the one before.
++ */
++static inline u32 flow_kind_capacity(u32 kind, u32 cap)
++{
++	return cap < kind - kind / FLOW_KIND_TOLERANCE ? cap : kind;
++}
++
++/* ---- Virtual time ------------------------------------------------------ */
++
++/* The load weight of a task as a cgroup weight, where nice 0 has the default. */
++static inline u32 flow_cgroup_weight(unsigned long weight)
++{
++	return clamp_t(u64, DIV_ROUND_CLOSEST_ULL((u64)weight * FLOW_WEIGHT_DFLT, 1024),
++		       1, FLOW_WEIGHT_MAX);
++}
++
++/*
++ * What a task of the cgroup weight @weight counts for. Kernel and I/O workers
++ * are @favored, as they often sit on the critical path of user tasks.
++ */
++static inline u32 flow_effective_weight(u32 weight, bool favored)
++{
++	if (favored)
++		weight += weight >> 1;
++	return min(weight, FLOW_WEIGHT_MAX);
++}
++
++/*
++ * Virtual time charged at @weight for @ran of CPU time in a burst that lasts
++ * for @burst so far. A burst that fits in a boosted slice is charged at the
++ * weight. Beyond that, the charge grows by one multiple each time the burst
++ * roughly doubles, so a task that never sleeps loses ground to those that do,
++ * while tasks that all behave that way still share the CPUs evenly.
++ */
++static inline u64 flow_charge_for(u32 weight, u64 ran, u64 burst)
++{
++	u32 scale = 1 + flow_log2(div_u64(burst, FLOW_SLICE_BOOST_NS) + 1);
++
++	return div_u64(ran * FLOW_WEIGHT_DFLT, weight) * scale;
++}
++
++/* @f ran for @ran, which continues its burst. */
++static inline void flow_charge_run(struct sched_flow_entity *f, u32 weight, u64 ran)
++{
++	f->burst += ran;
++	f->vtime += flow_charge_for(weight, ran, f->burst);
++}
++
++/*
++ * A burst that outlasts a boosted slice does not move the virtual clock, so
++ * it cannot drag the clock away from the tasks that run in short bursts.
++ */
++static inline bool flow_long_burst(u64 burst)
++{
++	return burst >= FLOW_SLICE_BOOST_NS;
++}
++
++/* @f computes for long, so it leaves the fastest CPUs to others. */
++static inline bool flow_computes_long(const struct sched_flow_entity *f)
++{
++	return flow_long_burst(flow_expected_burst(f));
++}
++
++/* @f runs in short bursts and sleeps often. */
++static inline bool flow_short_sleeper(const struct sched_flow_entity *f)
++{
++	return f->burst_avg < FLOW_SLEEPER_BURST_NS && f->sleep_hz >= FLOW_SLEEPER_HZ;
++}
++
++/*
++ * Keep @vtime near the clock at @now. The lower bound caps the credit of a
++ * task that slept, the upper one how far a task that computes falls behind.
++ */
++static inline u64 flow_clamp_vtime(u64 vtime, u64 now)
++{
++	if (time_before64(vtime, now - FLOW_VTIME_LAG_NS))
++		return now - FLOW_VTIME_LAG_NS;
++	if (time_after64(vtime, now + FLOW_VTIME_LAG_NS))
++		return now + FLOW_VTIME_LAG_NS;
++	return vtime;
++}
++
++/*
++ * The clock only follows short bursts, so it stops when only tasks that
++ * compute are left, and a task whose deadline lies far ahead of it, such as
++ * one at nice 19, would never come first. So a period in which the clock
++ * stayed at @last while tasks were @waiting moves it on by that period.
++ */
++static inline u64 flow_unfreeze(u64 vtime, u64 last, bool waiting)
++{
++	return vtime == last && waiting ? vtime + FLOW_PERIOD_NS : vtime;
++}
++
++/*
++ * @f used @ran waiting for another thread in sched_yield(). Up to
++ * FLOW_YIELD_CREDIT_NS of that per wakeup does not count toward its burst,
++ * which spares it the charge and the later deadline of a long one.
++ */
++static inline void flow_forgive_yield(struct sched_flow_entity *f, u64 ran)
++{
++	u32 credit = min_t(u64, ran, FLOW_YIELD_CREDIT_NS - f->yield_used);
++
++	f->yield_used += credit;
++	f->burst -= min_t(u64, credit, f->burst);
++}
++
++/* ---- Latency criticality ----------------------------------------------- */
++
++/*
++ * Score @f: high for tasks that sleep often, wake up others often and run
++ * briefly. Each factor goes through a logarithm so that none dominates. At
++ * most a quarter of the own score comes from the last waker and wakee.
++ */
++static inline u32 flow_calc_lat_cri(const struct sched_flow_entity *f, u32 weight, bool pinned)
++{
++	u64 burst = flow_expected_burst(f);
++	u32 sleeps = f->sleep_hz, brief = 1, score;
++
++	/* A task that ran for T without sleeping sleeps at most 1/T times. */
++	if (f->burst)
++		sleeps = min(sleeps, flow_rate(f->burst));
++	sleeps = min(sleeps, FLOW_RATE_MAX_HZ) + 1;
++
++	if (burst < FLOW_RUNTIME_MAX_NS)
++		brief += (u32)(FLOW_RUNTIME_MAX_NS - burst) / (u32)FLOW_SLICE_MIN_NS;
++
++	score = flow_log2((u64)sleeps * (min(f->wake_hz, FLOW_RATE_MAX_HZ) + 1)) +
++		flow_log2(brief * weight);
++	score = score * score ?: 1;
++	score += min(max(f->lat_cri_waker, f->lat_cri_wakee) >> 3, score >> 2);
++
++	if (f->flags & FLOW_F_SYNC)
++		score += 2;
++	if (f->flags & FLOW_F_IRQ)
++		score += 2;
++	return score + pinned;
++}
++
++/*
++ * The score a task needs to make another one give up its CPU: halfway down
++ * from the highest score of recent periods to the average one.
++ */
++static inline u32 flow_urgent_bar(u32 avg, u32 max)
++{
++	return max > avg ? max - ((max - avg) >> 1) : max;
++}
++
++/* The @bar is zero until the first period with a sample is over. */
++static inline bool flow_reaches_bar(u32 lat_cri, u32 bar)
++{
++	return bar && lat_cri >= bar;
++}
++
++/*
++ * The score below which a running task is clearly less latency critical than
++ * one of @own: it trails by as much as the bar lies above the average. Zero
++ * for a task that is no more latency critical than most.
++ */
++static inline u32 flow_clearly_below(u32 own, u32 bar, u32 avg)
++{
++	if (bar <= avg || own <= avg || own <= bar - avg)
++		return 0;
++	return own - (bar - avg);
++}
++
++/* ---- Deadlines --------------------------------------------------------- */
++
++/* How far past its virtual time @f is due when its burst lasts for @burst. */
++static inline u32 flow_deadline_offset(const struct sched_flow_entity *f, u64 burst)
++{
++	return (u32)(FLOW_SLICE_MAX_NS + min_t(u64, burst, FLOW_BURST_MAX_NS)) / f->lat_cri;
++}
++
++/*
++ * How long @f may wait once it is queued: its deadline offset as wall time,
++ * but no longer than the budget that everybody waiting for a CPU shares.
++ */
++static inline u32 flow_allowed_wait(const struct sched_flow_entity *f)
++{
++	return clamp_t(u32, flow_deadline_offset(f, f->burst), FLOW_WAIT_MIN_NS, FLOW_BUDGET_NS);
++}
++
++/* ---- Slices ------------------------------------------------------------ */
++
++/*
++ * The budget of a CPU, split evenly over a task and @waiting others. It goes
++ * by count, as the weight already sets how fast a task is charged.
++ */
++static inline u32 flow_budget_slice(unsigned int waiting)
++{
++	if (waiting >= FLOW_BUDGET_NS / FLOW_SLICE_MIN_NS)
++		return FLOW_SLICE_MIN_NS;
++	return min_t(u32, (u32)FLOW_BUDGET_NS / (waiting + 1), FLOW_SLICE_MAX_NS);
++}
++
++/*
++ * The slice of @f on a CPU of the capacity @cap while @waiting others wait. A
++ * burst that outlasts it but ends within a boosted slice gets that much while
++ * nobody waits. A slice is time, and a burst is work.
++ */
++static inline u32 flow_calc_slice(const struct sched_flow_entity *f, unsigned int waiting,
++				  u32 cap)
++{
++	u64 burst = flow_time_on(cap, flow_expected_burst(f));
++	u32 slice = flow_budget_slice(waiting);
++
++	if (!waiting && burst >= slice && burst < FLOW_SLICE_BOOST_NS)
++		return min_t(u32, burst + FLOW_SLICE_MIN_NS, FLOW_SLICE_BOOST_NS);
++	return slice;
++}
++
++/*
++ * @slice, which starts at @now, cut short to end by @end when that is set, but
++ * not below a minimum slice.
++ */
++static inline u64 flow_cap_slice(u64 slice, u64 end, u64 now)
++{
++	u64 left;
++
++	if (!end)
++		return slice;
++	left = time_after64(end, now) ? end - now : 0;
++	return min_t(u64, slice, max_t(u64, left, FLOW_SLICE_MIN_NS));
++}
++
++/*
++ * How long @f, which ran for @burst since it woke up, is expected to keep a CPU
++ * of the capacity @cap: to the end of a typical burst, or of its @slice once it
++ * is past that.
++ */
++static inline u64 flow_expected_run(const struct sched_flow_entity *f, u64 burst, u64 slice,
++				    u32 cap)
++{
++	return f->burst_avg > burst ? min(flow_time_on(cap, f->burst_avg - burst), slice) : slice;
++}
++
++/*
++ * Whether the grant budget @clk of a CPU has room at @now, and where it stands
++ * after one grant. All grants made in a time W add up to at most a tenth of W
++ * and half a millisecond.
++ */
++static inline bool flow_spend_grant(u64 clk, u64 now, u64 *next)
++{
++	u64 from = time_after64(clk, now) ? clk : now;
++
++	*next = from + FLOW_GRANT_NS * FLOW_GRANT_SHARE;
++	return from - now <= FLOW_GRANT_BURST_NS;
++}
++
++#endif /* _KERNEL_SCHED_FLOW_CALC_H */
+diff -urN a/kernel/sched/flow.h b/kernel/sched/flow.h
+--- a/kernel/sched/flow.h
++++ b/kernel/sched/flow.h
+@@ -0,0 +1,2938 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Flow: the default mode of scx_flow 5.3.19 inside the fair class.
++ *
++ * While kernel.sched_flow is on, every entry point of the fair class branches
++ * here, and none of the CFS code runs. Tasks are scored by how much they
++ * behave like part of an interactive pipeline and wait ordered by a virtual
++ * deadline derived from that score, see flow_calc.h for the formulas.
++ *
++ * Queues. Tasks that may move wait in one queue that all CPUs share, and
++ * tasks bound to a CPU wait in a queue of that CPU. Each CPU also has a local
++ * list with the tasks it runs next, in the order they arrived. A wakeup that
++ * finds an idle CPU, or takes one over from a clearly less latency critical
++ * task, goes straight to the local list of that CPU. The original has a shared
++ * queue per last level cache. This one is always for the whole machine, as if
++ * it had a single cache. That is the same thing where there is one, and with
++ * several no task can be left behind in a cache whose CPUs are busy or gone.
++ *
++ * Accounting. Task groups are flat, as cgroup weights do not count in the
++ * default mode of the original. The root cfs_rq keeps the usual counts, which
++ * the core reads, but the tree of any cfs_rq stays empty, and there is no load
++ * tracking and no bandwidth control. The frequency governor gets a target from
++ * here instead of a utilization, see flow_set_perf().
++ *
++ * Capacity. Where the CPUs differ in it, CPU time counts as the work it got
++ * done, latency critical tasks and those that sleep often look for a CPU among
++ * the fastest first, and tasks that compute for long among the slowest, see
++ * flow_pick_by_capacity().
++ *
++ * Isolation. A CPU that is isolated is treated like one that goes offline: it
++ * takes nothing from the queues, and only runs what is bound to it, see
++ * flow_cpu_open().
++ *
++ * Locking. The lock of a queue nests inside a runqueue lock. Two runqueues are
++ * only locked at a time while a task moves between them, see flow_move_task():
++ *
++ *	p->pi_lock -> rq->lock -> flow_queue::lock
++ *
++ * A queued task belongs to the runqueue of task_cpu(p), whose lock guards its
++ * scheduling state, the local list and the other lists of flow_cpu. Only what
++ * concerns its place in a queue is guarded by the lock of that queue. A CPU
++ * that takes a task of another runqueue from a queue first unlinks it and
++ * notes itself in holding_cpu, then drops the queue lock and locks the
++ * runqueue of the task. If the task was dequeued in between, holding_cpu was
++ * cleared and the CPU lost it. Whatever has to lock another runqueue on the
++ * way through an enqueue is put off until the own one may be unlocked, see
++ * flow_run_deferred(). What CPUs read of each other to choose a victim is
++ * atomic, and a stale value only leads to a different choice.
++ *
++ * Copyright (c) 2026 Galih Tama <galpt@v.recipes>
++ */
++#ifndef _KERNEL_SCHED_FLOW_H
++#define _KERNEL_SCHED_FLOW_H
++
++#ifdef CONFIG_SCHED_FLOW
++
++#include <linux/stop_machine.h>
++#include <linux/sysctl.h>
++
++#include "flow_calc.h"
++#include "flow_stats.h"
++
++/* CPUs looked at for a victim, and for a CPU that a wakeup takes over. */
++#define FLOW_VICTIM_PROBES	4
++#define FLOW_TAKE_PROBES	32
++
++/* How long a task has to have had its CPU before a wakeup may take it. */
++#define FLOW_TAKE_RUN_NS	(50 * NSEC_PER_USEC)
++
++/* Tasks at the head of a queue that are looked at. */
++#define FLOW_AHEAD_DEPTH	4
++
++/*
++ * How long before a latency critical task is due the due timer goes off. It
++ * covers a late timer, the IPI to the victim and its switch.
++ */
++#define FLOW_DUE_LEAD_NS	(50 * NSEC_PER_USEC)
++
++/* How often a CPU looks at the tasks that wait for it, see flow_check_fn(). */
++#define FLOW_CHECK_NS		NSEC_PER_MSEC
++
++/* How old the performance target of a busy CPU is when it is sent again. */
++#define FLOW_PERF_REFRESH_NS	NSEC_PER_MSEC
++
++/*
++ * How long a core of the fastest kind has to be idle before a hog on a slower
++ * CPU is moved up, and how long none is after one gave up a fast core.
++ */
++#define FLOW_PULL_IDLE_NS	FLOW_SLICE_BOOST_NS
++#define FLOW_PULL_HOLD_NS	NSEC_PER_SEC
++
++/* Flags of an enqueue, on top of ENQUEUE_*. */
++#define FLOW_ENQ_IMMED		0x010000	/* run at once or hand back */
++#define FLOW_ENQ_PREEMPT	0x020000	/* take the CPU from its task */
++#define FLOW_ENQ_HEAD		0x040000	/* run before the others */
++#define FLOW_ENQ_LAST		0x080000	/* the CPU goes idle otherwise */
++#define FLOW_ENQ_AGAIN		0x100000	/* did not run since the last one */
++#define FLOW_ENQ_BACK		0x200000	/* handed back, see FLOW_ENQ_IMMED */
++#define FLOW_ENQ_MOVE		0x400000	/* moves to a chosen local list */
++
++struct flow_queue {
++	raw_spinlock_t		lock;
++	unsigned int		nr;
++	struct rb_root_cached	tasks;		/* by deadline */
++};
++
++struct flow_cpu {
++	/* What other CPUs read to choose a victim. */
++	atomic64_t	stop_clk;	/* expected stop, 0 if no victim */
++	atomic64_t	take_clk;	/* a wakeup may take it from then on */
++	atomic64_t	burst_clk;	/* start of the burst, had it not stopped */
++	atomic64_t	idle_clk;	/* when it ran out of work, 0 if busy */
++	u32		lat_cri;	/* score of the running task */
++
++	atomic64_t	slice_end;	/* when the slice timer ends the slice */
++	atomic64_t	grant_clk;	/* budget of grants to kernel threads */
++	atomic_t	nr_pinned;	/* bound tasks that wait for the CPU */
++	u32		cap;		/* capacity, scaled to the fastest */
++	unsigned long	raw_cap;	/* what that was calculated from */
++	bool		pull;		/* its task should move to a faster one */
++
++	/* Scores of the tasks started this period. */
++	atomic_t	sum_lat_cri;
++	atomic_t	nr_started;
++	u32		max_lat_cri;
++
++	struct flow_queue	pinned;
++
++	/* Guarded by the runqueue lock. */
++	struct list_head	local;		/* runs next */
++	struct list_head	deferred;	/* goes to another local list */
++	bool		in_balance;	/* choosing the next task */
++	bool		hand_back;	/* look for tasks to hand back */
++	bool		release;	/* and hand back all of them */
++	bool		released;	/* a higher class has the CPU */
++	bool		goes_idle;	/* the choice is to run nothing */
++	int		hog_target;	/* where the current task goes, or -1 */
++	u32		perf;		/* performance target, see flow_set_perf() */
++	u64		perf_clk;	/* when it was last sent */
++
++	int			cpu;
++	bool			end_slice;	/* the running task has to stop */
++	int			kicked;		/* @kick_csd is on its way */
++	call_single_data_t	kick_csd;
++	struct callback_head	callback;
++	struct hrtimer		slice_timer;
++} ____cacheline_aligned_in_smp;
++
++struct flow_victim {
++	int	cpu;
++	u32	lat_cri;
++	u64	stop;
++};
++
++static DEFINE_PER_CPU_SHARED_ALIGNED(struct flow_cpu, flow_cpus);
++
++/* The tasks that may run on more than one CPU. */
++static struct flow_queue flow_shared ____cacheline_aligned_in_smp;
++
++/* The system virtual time, which never moves backward. */
++static atomic64_t flow_clock ____cacheline_aligned_in_smp = ATOMIC64_INIT(0);
++
++/* Idle CPUs, and those whose whole core is idle. A claim clears the bit. */
++static struct cpumask flow_idle_cpus;
++static struct cpumask flow_idle_cores;
++
++/* The CPU that flow_any_cpu() returned last here. */
++static DEFINE_PER_CPU(int, flow_last_any);
++
++/*
++ * The CPUs of the highest capacity, those of the lowest, all but those of the
++ * lowest and all but those of the highest, see flow_pick_in_caps().
++ */
++enum flow_caps {
++	FLOW_CAP_TOP,
++	FLOW_CAP_LOW,
++	FLOW_CAP_ABOVE_LOW,
++	FLOW_CAP_BELOW_TOP,
++	FLOW_NR_CAPS,
++};
++
++/* Only used where the CPUs differ in capacity. */
++static struct {
++	bool		differ;
++	bool		middle;		/* some are neither fastest nor slowest */
++	struct cpumask	cpus[FLOW_NR_CAPS];
++	struct cpumask	open;		/* the CPUs that were looked at */
++	atomic64_t	left_clk;	/* when a hog last gave up a fast core */
++} flow_caps;
++
++/*
++ * Goes off shortly before the first latency critical task in the shared queue
++ * is due. @armed is that time, zero if unset, and @late is set when such a
++ * task started too late.
++ */
++static struct {
++	struct hrtimer	timer;
++	atomic64_t	armed;
++	int		late;
++} flow_due;
++
++/* Looks at the running tasks while others wait, see flow_check_fn(). */
++static struct {
++	struct hrtimer	timer;
++	int		armed;
++} flow_check;
++
++/* Folds the samples of every CPU each period, see flow_period_fn(). */
++static struct {
++	struct hrtimer	timer;
++	u64		vtime;		/* the virtual time at its last run */
++	int		parked;		/* stopped, as nothing runs */
++} flow_period;
++
++/* ---- State --------------------------------------------------------------- */
++
++/*
++ * The clock of every time stamp. They are compared between CPUs, which rules
++ * out the runqueue clock, as that one only moves when it is updated.
++ */
++static inline u64 flow_now(void)
++{
++	return ktime_get_ns();
++}
++
++static inline struct flow_cpu *flow_cpu(int cpu)
++{
++	return &per_cpu(flow_cpus, cpu);
++}
++
++/* @cpu takes part, which it does not while it goes offline or is isolated. */
++static inline bool flow_cpu_open(int cpu)
++{
++	return cpu_active(cpu) && !cpu_isolated(cpu);
++}
++
++static inline u32 flow_capacity(int cpu)
++{
++	return READ_ONCE(flow_cpu(cpu)->cap);
++}
++
++static inline u64 flow_vtime_now(void)
++{
++	return atomic64_read(&flow_clock);
++}
++
++static void flow_advance_vtime(u64 vtime)
++{
++	s64 now = atomic64_read(&flow_clock);
++
++	while (time_after64(vtime, (u64)now))
++		if (atomic64_try_cmpxchg(&flow_clock, &now, vtime))
++			return;
++}
++
++static inline bool flow_has_flag(const struct task_struct *p, u32 flag)
++{
++	return p->flow.flags & flag;
++}
++
++/* Clear @flags and tell whether any of them was set. */
++static inline bool flow_take_flag(struct task_struct *p, u32 flags)
++{
++	bool was_set = p->flow.flags & flags;
++
++	p->flow.flags &= ~flags;
++	return was_set;
++}
++
++static inline bool flow_task_queued(const struct task_struct *p)
++{
++	return p->sched_class == &fair_sched_class && p->se.on_rq;
++}
++
++static inline bool flow_is_pinned(const struct task_struct *p)
++{
++	return p->nr_cpus_allowed == 1;
++}
++
++/* @p runs in a class that goes before the fair one. */
++static inline bool flow_above_fair(const struct task_struct *p)
++{
++	return p->sched_class != &fair_sched_class && p->sched_class != &idle_sched_class;
++}
++
++/* The tasks of @rq that belong to other classes. */
++static inline unsigned int flow_nr_others(const struct rq *rq)
++{
++	return rq->nr_running - rq->cfs.h_nr_running;
++}
++
++/*
++ * @p is a user thread that may only run on one CPU, so it owns that CPU, see
++ * flow_owner_waits(). Kernel threads wake up far too often to move other
++ * tasks away for as long as they run, and get short grants instead.
++ */
++static inline bool flow_owns_cpu(const struct task_struct *p)
++{
++	return flow_is_pinned(p) && !(p->flags & PF_KTHREAD);
++}
++
++static inline bool flow_task_fits(const struct task_struct *p, int cpu)
++{
++	return cpumask_test_cpu(cpu, &p->cpus_allowed);
++}
++
++static inline u32 flow_task_weight(struct task_struct *p)
++{
++	unsigned long weight = WEIGHT_IDLEPRIO;
++
++	if (!idle_policy(p->policy))
++		weight = sched_prio_to_weight[p->static_prio - MAX_RT_PRIO];
++	return flow_effective_weight(flow_cgroup_weight(weight),
++				     p->flags & (PF_KTHREAD | PF_WQ_WORKER));
++}
++
++/* CPU time that @p got in its current run, as of the last flow_update_curr(). */
++static inline u64 flow_ran(const struct task_struct *p)
++{
++	return p->se.sum_exec_runtime - p->flow.run_start;
++}
++
++/* The work that @p did in that time. */
++static inline u64 flow_worked(const struct task_struct *p)
++{
++	return flow_work_on(flow_capacity(task_cpu(p)), flow_ran(p));
++}
++
++static inline void flow_begin_run(struct task_struct *p)
++{
++	p->flow.run_start = p->se.sum_exec_runtime;
++}
++
++static inline u32 flow_urgent_score(void)
++{
++	return READ_ONCE(flow_scores.bar);
++}
++
++/* @p is more latency critical than most. */
++static inline bool flow_is_critical(const struct task_struct *p)
++{
++	return p->flow.lat_cri >= READ_ONCE(flow_scores.avg);
++}
++
++/* @p is latency critical enough to interrupt others while it is queued. */
++static inline bool flow_is_urgent(const struct task_struct *p)
++{
++	return flow_reaches_bar(p->flow.lat_cri, flow_urgent_score());
++}
++
++/* A CPU without a stop stamp is no victim: it is idle or already claimed. */
++static inline void flow_clear_victim(struct flow_cpu *fc)
++{
++	WRITE_ONCE(fc->lat_cri, 0);
++	atomic64_set(&fc->stop_clk, 0);
++}
++
++/* The CPU of @fc has nothing to run, so nothing needs to wake it up. */
++static inline void flow_go_idle(struct flow_cpu *fc)
++{
++	flow_clear_victim(fc);
++	if (!atomic64_read(&fc->idle_clk))
++		atomic64_set(&fc->idle_clk, flow_now());
++	atomic64_set(&fc->slice_end, 0);
++	hrtimer_try_to_cancel(&fc->slice_timer);
++}
++
++/* Give everything flow knows about @p its first value. */
++void flow_init_task(struct task_struct *p)
++{
++	struct sched_flow_entity *f = &p->flow;
++
++	memset(f, 0, sizeof(*f));
++	f->vtime = flow_vtime_now();
++	f->lat_cri = 1;
++	f->pinned_cpu = -1;
++	f->holding_cpu = -1;
++	f->target_cpu = -1;
++	flow_begin_run(p);
++	RB_CLEAR_NODE(&f->node);
++	INIT_LIST_HEAD(&f->list);
++}
++
++/*
++ * Refresh the score of @p, which uses up what it inherited from its last
++ * wakeup, keep its virtual time in range and set its deadline.
++ */
++static void flow_score_task(struct task_struct *p)
++{
++	struct sched_flow_entity *f = &p->flow;
++
++	f->lat_cri = flow_calc_lat_cri(f, flow_task_weight(p), flow_is_pinned(p));
++	f->lat_cri_waker = 0;
++	f->lat_cri_wakee = 0;
++	f->vtime = flow_clamp_vtime(f->vtime, flow_vtime_now());
++	f->deadline = f->vtime + flow_deadline_offset(f, f->burst);
++}
++
++/* ---- Performance --------------------------------------------------------- */
++
++/*
++ * Ask the frequency governor for @perf on the CPU of the locked @rq. A busy CPU
++ * asks for the highest level there is, and one that was idle for a period for
++ * half of what it can do.
++ */
++static void flow_set_perf(struct rq *rq, u32 perf, u64 now)
++{
++	struct flow_cpu *fc = flow_cpu(cpu_of(rq));
++
++	WRITE_ONCE(fc->perf, perf);
++	WRITE_ONCE(fc->perf_clk, now);
++	cpufreq_update_util(rq, 0);
++}
++
++/* What the governor takes in place of the utilization of the class. */
++unsigned long flow_perf(int cpu)
++{
++	return READ_ONCE(flow_cpu(cpu)->perf);
++}
++
++static inline u32 flow_idle_perf(int cpu)
++{
++	if (!READ_ONCE(flow_caps.differ))
++		return SCHED_CAPACITY_SCALE / 2;
++	return max_t(u32, arch_scale_cpu_capacity(NULL, cpu) / 2, 1);
++}
++
++/* Lower the target of @cpu once it was idle for a whole period. */
++static void flow_lower_perf(int cpu, u64 now)
++{
++	struct flow_cpu *fc = flow_cpu(cpu);
++	u64 idle = atomic64_read(&fc->idle_clk);
++	struct rq *rq = cpu_rq(cpu);
++	struct rq_flags rf;
++
++	if (!idle || now - idle < FLOW_PERIOD_NS || flow_perf(cpu) == flow_idle_perf(cpu))
++		return;
++	rq_lock(rq, &rf);
++	if (rq->curr == rq->idle) {
++		update_rq_clock(rq);
++		flow_set_perf(rq, flow_idle_perf(cpu), now);
++	}
++	rq_unlock(rq, &rf);
++}
++
++/* ---- Kicks --------------------------------------------------------------- */
++
++static void flow_resched_self(struct flow_cpu *fc)
++{
++	const struct sched_class *class = current->sched_class;
++
++	if (class == &idle_sched_class ||
++	    (class == &fair_sched_class && READ_ONCE(fc->end_slice))) {
++		set_tsk_need_resched(current);
++		set_preempt_need_resched();
++	}
++}
++
++static void flow_kick_fn(void *info)
++{
++	struct flow_cpu *fc = info;
++
++	/* A later kick is either seen below or sends another interrupt. */
++	smp_store_mb(fc->kicked, 0);
++	flow_resched_self(fc);
++}
++
++/*
++ * Make @cpu choose a task if it is idle. This works under any runqueue lock,
++ * as it takes none itself.
++ */
++static void flow_kick(int cpu)
++{
++	struct flow_cpu *fc = flow_cpu(cpu);
++
++	if (cpu == smp_processor_id())
++		flow_resched_self(fc);
++	else if (!xchg(&fc->kicked, 1) && smp_call_function_single_async(cpu, &fc->kick_csd))
++		WRITE_ONCE(fc->kicked, 0);	/* the CPU is offline */
++}
++
++/*
++ * End the slice of the task on @cpu and interrupt it. The request is dropped
++ * if another task starts there first.
++ */
++static void flow_kick_preempt(int cpu)
++{
++	WRITE_ONCE(flow_cpu(cpu)->end_slice, true);
++	flow_kick(cpu);
++}
++
++/* ---- Queues -------------------------------------------------------------- */
++
++static inline struct task_struct *flow_node_task(struct rb_node *node)
++{
++	return node ? rb_entry(node, struct task_struct, flow.node) : NULL;
++}
++
++static inline struct task_struct *flow_queue_first(struct flow_queue *q)
++{
++	return flow_node_task(rb_first_cached(&q->tasks));
++}
++
++static inline struct task_struct *flow_queue_next(struct task_struct *p)
++{
++	return flow_node_task(rb_next(&p->flow.node));
++}
++
++static inline unsigned int flow_queue_nr(const struct flow_queue *q)
++{
++	return READ_ONCE(q->nr);
++}
++
++static void flow_queue_link(struct flow_queue *q, struct task_struct *p)
++{
++	struct rb_node **link = &q->tasks.rb_root.rb_node, *parent = NULL;
++	bool first = true;
++
++	lockdep_assert_held(&q->lock);
++	while (*link) {
++		parent = *link;
++		if (time_before64(p->flow.deadline, flow_node_task(parent)->flow.deadline)) {
++			link = &parent->rb_left;
++		} else {
++			link = &parent->rb_right;
++			first = false;
++		}
++	}
++	rb_link_node(&p->flow.node, parent, link);
++	rb_insert_color_cached(&p->flow.node, &q->tasks, first);
++	WRITE_ONCE(q->nr, q->nr + 1);
++}
++
++static void flow_queue_unlink(struct flow_queue *q, struct task_struct *p)
++{
++	lockdep_assert_held(&q->lock);
++	rb_erase_cached(&p->flow.node, &q->tasks);
++	RB_CLEAR_NODE(&p->flow.node);
++	WRITE_ONCE(q->nr, q->nr - 1);
++}
++
++/*
++ * Take @p out of @q for a move to another CPU. The caller drops the queue
++ * lock, locks the runqueue of @p and asks flow_still_held().
++ */
++static void flow_hold(struct flow_queue *q, struct task_struct *p)
++{
++	flow_queue_unlink(q, p);
++	p->flow.holding_cpu = smp_processor_id();
++}
++
++static inline bool flow_still_held(const struct task_struct *p)
++{
++	return p->flow.holding_cpu == smp_processor_id();
++}
++
++/* Take @p out of whatever it waits in, if anything. */
++static void flow_unqueue(struct task_struct *p)
++{
++	struct sched_flow_entity *f = &p->flow;
++	struct flow_queue *q = f->queue;
++
++	if (!q) {
++		list_del_init(&f->list);
++		return;
++	}
++	raw_spin_lock(&q->lock);
++	if (f->holding_cpu < 0)
++		flow_queue_unlink(q, p);
++	else
++		f->holding_cpu = -1;
++	raw_spin_unlock(&q->lock);
++	f->queue = NULL;
++}
++
++static bool flow_tasks_wait(void)
++{
++	int cpu;
++
++	if (flow_queue_nr(&flow_shared))
++		return true;
++	for_each_online_cpu(cpu)
++		if (flow_queue_nr(&flow_cpu(cpu)->pinned))
++			return true;
++	return false;
++}
++
++/* Set the check timer to the next multiple of its period, as a tick is. */
++static void flow_arm_check(void)
++{
++	if (!READ_ONCE(flow_check.armed) && !xchg(&flow_check.armed, 1))
++		hrtimer_start(&flow_check.timer,
++			      ns_to_ktime((div_u64(flow_now(), FLOW_CHECK_NS) + 1) *
++					  FLOW_CHECK_NS),
++			      HRTIMER_MODE_ABS);
++}
++
++static void flow_queue_task(struct flow_queue *q, struct task_struct *p)
++{
++	raw_spin_lock(&q->lock);
++	flow_queue_link(q, p);
++	raw_spin_unlock(&q->lock);
++	p->flow.queue = q;
++
++	/*
++	 * Pairs with the barrier in __flow_schedule_tail(): either the search for
++	 * an idle CPU that follows sees the one that goes idle now, or that one
++	 * sees the task.
++	 */
++	smp_mb();
++	flow_arm_check();
++}
++
++/* No other task runs before one that is put on the local list of @rq now. */
++static bool flow_rq_open(struct rq *rq, bool preempt)
++{
++	if (flow_nr_others(rq) || flow_above_fair(rq->curr))
++		return false;
++	return flow_cpu(cpu_of(rq))->in_balance || is_idle_task(rq->curr) || preempt;
++}
++
++/*
++ * Let @p run next on @rq. A task that has to run at once but cannot, as
++ * another one is there before it, is handed back to flow_enqueue() as soon as
++ * the locks allow, where any CPU can take it.
++ */
++static void flow_insert_local(struct rq *rq, struct task_struct *p, int flags)
++{
++	struct flow_cpu *fc = flow_cpu(cpu_of(rq));
++	struct task_struct *curr = rq->curr;
++	bool preempt = flags & FLOW_ENQ_PREEMPT;
++
++	lockdep_assert_held(&rq->lock);
++	if (flags & (FLOW_ENQ_HEAD | FLOW_ENQ_PREEMPT))
++		list_add(&p->flow.list, &fc->local);
++	else
++		list_add_tail(&p->flow.list, &fc->local);
++	if (flags & FLOW_ENQ_IMMED)
++		p->flow.flags |= FLOW_F_IMMED;
++	if (p == curr)
++		return;
++
++	if (flow_has_flag(p, FLOW_F_IMMED) &&
++	    (!list_is_singular(&fc->local) || !flow_rq_open(rq, preempt)))
++		fc->hand_back = true;
++	if (fc->in_balance)
++		return;
++	if (is_idle_task(curr)) {
++		resched_curr(rq);
++	} else if (preempt && curr->sched_class == &fair_sched_class) {
++		curr->flow.slice = 0;
++		resched_curr(rq);
++	}
++}
++
++/*
++ * Move @p from the locked @src to the local list of @dst, which ends up locked
++ * instead.
++ */
++static void flow_move_task(struct rq *src, struct task_struct *p, struct rq *dst, int flags)
++{
++	WRITE_ONCE(p->on_rq, TASK_ON_RQ_MIGRATING);
++	deactivate_task(src, p, 0);
++	p->flow.move_flags = flags | FLOW_ENQ_MOVE;
++	/* The window statistics of the task move with it, which takes both locks. */
++	double_lock_balance(src, dst);
++	set_task_cpu(p, cpu_of(dst));
++	double_unlock_balance(dst, src);
++	activate_task(dst, p, 0);
++	p->on_rq = TASK_ON_RQ_QUEUED;
++}
++
++/* ---- Slices -------------------------------------------------------------- */
++
++/*
++ * Tasks waiting for @cpu: those bound to it and its share of the others,
++ * rounded up, since every open CPU serves those.
++ */
++static inline unsigned int flow_nr_waiting(int cpu)
++{
++	unsigned int shared = flow_queue_nr(&flow_shared);
++	int cpus;
++
++	if (shared) {
++		cpus = num_active_cpus() - cpumask_weight(cpu_isolated_mask);
++		shared = DIV_ROUND_UP(shared, max(cpus, 1));
++	}
++	return flow_queue_nr(&flow_cpu(cpu)->pinned) + shared;
++}
++
++/*
++ * @slice starts on @cpu at @now. The kernel only looks at a slice at a tick,
++ * so a timer ends it on time instead, whatever the tick rate.
++ */
++static void flow_time_slice(int cpu, u32 slice, u64 now)
++{
++	struct flow_cpu *fc = flow_cpu(cpu);
++
++	atomic64_set(&fc->slice_end, now + slice);
++	hrtimer_start(&fc->slice_timer, ns_to_ktime(now + slice), HRTIMER_MODE_ABS_PINNED);
++}
++
++/*
++ * A slice that was cut short or a task that started since set the timer again,
++ * and a CPU that went idle cleared the end.
++ */
++static enum hrtimer_restart flow_slice_fn(struct hrtimer *timer)
++{
++	struct flow_cpu *fc = container_of(timer, struct flow_cpu, slice_timer);
++	u64 end = atomic64_read(&fc->slice_end);
++
++	if (end && !time_before64(flow_now(), end)) {
++		atomic64_set(&fc->slice_end, 0);
++		flow_kick_preempt(fc->cpu);
++	}
++	return HRTIMER_NORESTART;
++}
++
++/*
++ * Cut the slice of @p, the task running on @cpu, down to @slice from now. A
++ * slice that already ends sooner keeps its end.
++ */
++static void flow_cut_slice(struct task_struct *p, int cpu, u32 slice)
++{
++	u64 now, end;
++
++	if (p->flow.slice <= slice)
++		return;
++	p->flow.slice = slice;
++	now = flow_now();
++	end = atomic64_read(&flow_cpu(cpu)->slice_end);
++	if (!end || time_after64(end, now + slice))
++		flow_time_slice(cpu, slice, now);
++}
++
++/* Account for @ran, the time that @p just got, as update_curr() does. */
++static void flow_account_curr(struct rq *rq, struct task_struct *p, u64 ran)
++{
++	struct sched_entity *se = &p->se;
++
++	schedstat_set(se->statistics.exec_max, max(ran, se->statistics.exec_max));
++	se->sum_exec_runtime += ran;
++	schedstat_add(rq->cfs.exec_clock, ran);
++	trace_sched_stat_runtime(p, ran, se->vruntime);
++#if IS_ENABLED(CONFIG_OPLUS_FEATURE_CPU_JANKINFO)
++	jankinfo_tasktrack_update_time(p, TRACE_RUNNING, ran);
++#endif
++	cgroup_account_cputime(p, ran);
++	account_group_exec_runtime(p, ran);
++#if defined(OPLUS_FEATURE_HEALTHINFO) && defined(CONFIG_OPLUS_JANK_INFO)
++	update_jank_trace_info(p, JANK_TRACE_RUNNING, cpu_of(rq), ran);
++#endif
++}
++
++/*
++ * Bring the CPU time of the running task up to date and take it off its slice.
++ * Every path that looks at the slice comes through here first.
++ */
++void flow_update_curr(struct rq *rq)
++{
++	struct flow_cpu *fc = flow_cpu(cpu_of(rq));
++	u64 now = rq_clock_task(rq);
++	struct task_struct *curr;
++	s64 ran;
++
++	if (!rq->cfs.curr)
++		return;
++	curr = task_of(rq->cfs.curr);
++	ran = now - curr->se.exec_start;
++	if (ran > 0) {
++		curr->se.exec_start = now;
++		flow_account_curr(rq, curr, ran);
++		curr->flow.slice -= min_t(u64, curr->flow.slice, ran);
++	}
++	if (READ_ONCE(fc->end_slice)) {
++		WRITE_ONCE(fc->end_slice, false);
++		curr->flow.slice = 0;
++	}
++}
++
++/* ---- Idle CPUs ----------------------------------------------------------- */
++
++/* The CPUs of the core of @cpu, including itself. */
++static inline const struct cpumask *flow_core_mask(int cpu)
++{
++#ifdef CONFIG_SCHED_SMT
++	return cpu_smt_mask(cpu);
++#else
++	return cpumask_of(cpu);
++#endif
++}
++
++/* The CPU of @rq starts or stops being idle. */
++void __flow_note_idle(struct rq *rq, bool idle)
++{
++	int cpu = cpu_of(rq), other;
++
++	if (!idle) {
++		cpumask_clear_cpu(cpu, &flow_idle_cpus);
++		for_each_cpu(other, flow_core_mask(cpu))
++			cpumask_clear_cpu(other, &flow_idle_cores);
++		return;
++	}
++	if (!flow_cpu_open(cpu))
++		return;
++	cpumask_set_cpu(cpu, &flow_idle_cpus);
++	if (!cpumask_subset(flow_core_mask(cpu), &flow_idle_cpus))
++		return;
++	for_each_cpu(other, flow_core_mask(cpu))
++		cpumask_set_cpu(other, &flow_idle_cores);
++}
++
++/*
++ * Take @cpu out of the idle ones, true if nobody else did first. Its core is
++ * no longer idle either way, which also ends the search of a caller that found
++ * the CPU there.
++ */
++static bool flow_claim_idle(int cpu)
++{
++	int other;
++
++	for_each_cpu(other, flow_core_mask(cpu))
++		cpumask_clear_cpu(other, &flow_idle_cores);
++	/* A CPU that went offline is no longer part of its core. */
++	cpumask_clear_cpu(cpu, &flow_idle_cores);
++	return cpumask_test_and_clear_cpu(cpu, &flow_idle_cpus);
++}
++
++/*
++ * Any open CPU of both @from and @also that @p may run on, a different one each
++ * time as far as possible. Returns nr_cpu_ids or more if there is none.
++ */
++static int flow_any_cpu(const struct task_struct *p, const struct cpumask *from,
++			const struct cpumask *also)
++{
++	int cpu;
++
++	for_each_cpu_wrap(cpu, from, __this_cpu_read(flow_last_any) + 1) {
++		if (!cpumask_test_cpu(cpu, also) || !flow_task_fits(p, cpu) ||
++		    !flow_cpu_open(cpu))
++			continue;
++		__this_cpu_write(flow_last_any, cpu);
++		return cpu;
++	}
++	return nr_cpu_ids;
++}
++
++static int flow_claim_idle_among(struct task_struct *p, const struct cpumask *idle,
++				 const struct cpumask *among)
++{
++	int cpu;
++
++	do {
++		cpu = flow_any_cpu(p, idle, among);
++		if (cpu >= nr_cpu_ids)
++			return -EBUSY;
++	} while (!flow_claim_idle(cpu));
++	return cpu;
++}
++
++/*
++ * Claim an idle CPU among @among for @p, or return a negative value if there is
++ * none. This is the order of the idle CPU picker of sched_ext, which the
++ * original relies on: for a waker that is about to sleep the previous CPU or
++ * else its own, then the previous CPU if its core is idle, any idle core, the
++ * previous CPU, and any other. With @whole_core, it ends at the idle cores.
++ */
++static int flow_pick_among(struct task_struct *p, int prev_cpu, int wake_flags,
++			   const struct cpumask *among, bool whole_core)
++{
++	bool prev_allowed = flow_task_fits(p, prev_cpu) && cpumask_test_cpu(prev_cpu, among);
++	int cpu = smp_processor_id();
++
++	if (wake_flags & WF_SYNC) {
++		if (prev_allowed && cpus_share_cache(cpu, prev_cpu) && flow_claim_idle(prev_cpu))
++			return prev_cpu;
++		if (!(current->flags & PF_EXITING) && list_empty_careful(&flow_cpu(cpu)->local) &&
++		    !cpumask_empty(&flow_idle_cpus) && flow_task_fits(p, cpu) &&
++		    cpumask_test_cpu(cpu, among) && flow_cpu_open(cpu))
++			return cpu;
++	}
++	if (sched_smt_active()) {
++		if (prev_allowed && cpumask_test_cpu(prev_cpu, &flow_idle_cores) &&
++		    flow_claim_idle(prev_cpu))
++			return prev_cpu;
++		cpu = flow_claim_idle_among(p, &flow_idle_cores, among);
++		if (cpu >= 0 || whole_core)
++			return cpu;
++	}
++	if (prev_allowed && flow_claim_idle(prev_cpu))
++		return prev_cpu;
++	return flow_claim_idle_among(p, &flow_idle_cpus, among);
++}
++
++/* A whole core of the fastest kind is idle. */
++static inline bool flow_fast_core_idle(void)
++{
++	return cpumask_intersects(&flow_caps.cpus[FLOW_CAP_TOP], &flow_idle_cores);
++}
++
++/*
++ * Claim an idle CPU for @p among the fastest if @fast is set, which takes a
++ * whole idle core, or else among the slowest. When there are more than two
++ * kinds and none of that one is idle, the CPUs above the slowest kind are tried
++ * in the first case, and those below the fastest in the second.
++ */
++static int flow_pick_in_caps(struct task_struct *p, int prev_cpu, int wake_flags, bool fast)
++{
++	const struct cpumask *cpus = flow_caps.cpus;
++	int cpu;
++
++	cpu = flow_pick_among(p, prev_cpu, wake_flags,
++			      &cpus[fast ? FLOW_CAP_TOP : FLOW_CAP_LOW], fast);
++	if (cpu >= 0 || !flow_caps.middle)
++		return cpu;
++	return flow_pick_among(p, prev_cpu, wake_flags,
++			       &cpus[fast ? FLOW_CAP_ABOVE_LOW : FLOW_CAP_BELOW_TOP], fast);
++}
++
++/*
++ * Claim an idle CPU of the capacity that suits @p. One that is more latency
++ * critical than most, or runs in short bursts and sleeps often, takes a fast
++ * one, where its bursts end soonest. One that computes for long takes a slow
++ * one, but only while no whole core of the fastest kind is idle: on a machine
++ * with little else to do, it may as well compute on a fast one. It moves away
++ * once those fill up, see flow_hog_leaves(), or up later, see flow_pull_hog().
++ * Returns a negative value when there is no such CPU or @p is neither kind of
++ * task. The caller then looks at every idle CPU, so that none idles while a task
++ * waits.
++ */
++static int flow_pick_by_capacity(struct task_struct *p, int prev_cpu, int wake_flags)
++{
++	if (flow_computes_long(&p->flow))
++		return flow_fast_core_idle() ? -EBUSY :
++		       flow_pick_in_caps(p, prev_cpu, wake_flags, false);
++	if (flow_short_sleeper(&p->flow) || flow_is_critical(p))
++		return flow_pick_in_caps(p, prev_cpu, wake_flags, true);
++	return -EBUSY;
++}
++
++/* Claim an idle CPU for @p, or return a negative value if there is none. */
++static int flow_pick_idle_cpu(struct task_struct *p, int prev_cpu, int wake_flags)
++{
++	int cpu;
++
++	if (READ_ONCE(flow_caps.differ)) {
++		cpu = flow_pick_by_capacity(p, prev_cpu, wake_flags);
++		if (cpu >= 0)
++			return cpu;
++	}
++	return flow_pick_among(p, prev_cpu, wake_flags, cpu_active_mask, false);
++}
++
++/*
++ * Wake up an idle CPU that can run @p. A pinned task can only use @cpu. When
++ * the wakeup already @searched for an idle CPU and found none, there is no point
++ * in doing so again.
++ */
++static bool flow_kick_idle(struct task_struct *p, int cpu, bool pinned, bool searched)
++{
++	if (pinned)
++		cpu = flow_claim_idle(cpu) ? cpu : -EBUSY;
++	else if (!searched)
++		cpu = flow_pick_idle_cpu(p, cpu, 0);
++	else
++		return false;
++	if (cpu < 0)
++		return false;
++	flow_kick(cpu);
++	flow_count(FLOW_STAT_KICK_IDLE);
++	return true;
++}
++
++/* ---- Victims ------------------------------------------------------------- */
++
++/*
++ * Fill in @v if the task on @cpu scores below @below and is expected to stop
++ * later than @stop.
++ */
++static bool flow_probe_victim(int cpu, u32 below, u64 stop, struct flow_victim *v)
++{
++	struct flow_cpu *fc = flow_cpu(cpu);
++
++	v->cpu = cpu;
++	v->stop = atomic64_read(&fc->stop_clk);
++	v->lat_cri = READ_ONCE(fc->lat_cri);
++	return v->stop && v->lat_cri < below && time_after64(v->stop, stop);
++}
++
++/* Clear the stop stamp, so that nobody else goes after the same victim. */
++static bool flow_claim_victim(const struct flow_victim *v)
++{
++	return atomic64_cmpxchg(&flow_cpu(v->cpu)->stop_clk, v->stop, 0) == v->stop;
++}
++
++/* Interrupt the task of a claimed victim, if it still has one. */
++static void flow_preempt_victim(const struct flow_victim *v)
++{
++	struct rq *rq = cpu_rq(v->cpu);
++
++	if (READ_ONCE(rq->curr) == rq->idle)
++		return;
++	flow_kick_preempt(v->cpu);
++	flow_count(FLOW_STAT_PREEMPT);
++}
++
++/*
++ * Look for a victim for @p whose task scores below @below. @cpu is checked
++ * first, then a few random CPUs, and the better of the first two candidates
++ * wins. Random probes keep enqueues on different CPUs from all going after the
++ * same one. A @pinned task only looks at @cpu.
++ */
++static bool flow_pick_victim(struct task_struct *p, int cpu, bool pinned, u32 below,
++			     struct flow_victim *best)
++{
++	struct sched_flow_entity *f = &p->flow;
++	u32 slice = flow_calc_slice(f, flow_nr_waiting(cpu), flow_capacity(cpu));
++	u64 stop = flow_now() + flow_expected_run(f, f->burst, slice, flow_capacity(cpu));
++	bool found = flow_probe_victim(cpu, below, stop, best);
++	struct flow_victim v;
++	int i;
++
++	if (pinned)
++		return found;
++	for (i = 0; i < FLOW_VICTIM_PROBES; i++) {
++		int probe = flow_any_cpu(p, cpu_active_mask, cpu_online_mask);
++
++		if (probe >= nr_cpu_ids || probe == cpu || (found && probe == best->cpu) ||
++		    !flow_probe_victim(probe, below, stop, &v))
++			continue;
++		if (!found) {
++			*best = v;
++			found = true;
++			continue;
++		}
++		if (v.lat_cri < best->lat_cri ||
++		    (v.lat_cri == best->lat_cri && time_after64(v.stop, best->stop)))
++			*best = v;
++		break;
++	}
++	return found;
++}
++
++static bool flow_claim_victim_for(struct task_struct *p, int cpu, bool pinned, u32 below,
++				  struct flow_victim *v)
++{
++	return flow_is_urgent(p) && flow_pick_victim(p, cpu, pinned, below, v) &&
++	       flow_claim_victim(v);
++}
++
++/*
++ * @p wakes up and found no idle CPU. Claim the one of @cpus with the least
++ * latency critical task for it, if that task is clearly less latency critical, had its
++ * CPU for a moment and is no kernel thread, as others wait for what those do.
++ * Every CPU is looked at, up to a limit, since a sample would miss the right
++ * one now and then. The task that loses its CPU is queued by its deadline.
++ */
++static int flow_take_over_among(struct task_struct *p, const struct cpumask *cpus)
++{
++	u32 below = flow_clearly_below(p->flow.lat_cri, flow_urgent_score(),
++				       READ_ONCE(flow_scores.avg));
++	struct flow_victim best = { .cpu = -1 }, v;
++	int i, cpu, first = -1;
++	u64 now, take;
++
++	if (!below)
++		return -EBUSY;
++	now = flow_now();
++	for (i = 0; i < FLOW_TAKE_PROBES; i++) {
++		cpu = flow_any_cpu(p, cpu_active_mask, cpus);
++		if (cpu >= nr_cpu_ids || cpu == first)
++			break;
++		if (first < 0)
++			first = cpu;
++		take = atomic64_read(&flow_cpu(cpu)->take_clk);
++		if (!take || !time_after64(now, take) || !flow_probe_victim(cpu, below, 0, &v))
++			continue;
++		if (best.cpu < 0 || v.lat_cri < best.lat_cri)
++			best = v;
++	}
++	return best.cpu >= 0 && flow_claim_victim(&best) ? best.cpu : -EBUSY;
++}
++
++/* A latency critical task takes over one of the fastest CPUs if it can. */
++static int flow_take_over(struct task_struct *p)
++{
++	int cpu = -EBUSY;
++
++	if (READ_ONCE(flow_caps.differ) && flow_is_critical(p))
++		cpu = flow_take_over_among(p, &flow_caps.cpus[FLOW_CAP_TOP]);
++	return cpu >= 0 ? cpu : flow_take_over_among(p, cpu_online_mask);
++}
++
++/*
++ * The task on @cpu has been computing for longer than a boosted slice since it
++ * last woke up and is less latency critical than @p.
++ */
++static bool flow_runs_hog(int cpu, const struct task_struct *p, u64 now)
++{
++	struct flow_cpu *fc = flow_cpu(cpu);
++
++	return now - atomic64_read(&fc->burst_clk) >= FLOW_SLICE_BOOST_NS &&
++	       READ_ONCE(fc->lat_cri) < p->flow.lat_cri;
++}
++
++/*
++ * @p wakes up. That includes a task that is handed back, as the CPU it was
++ * sent to or that took it from a queue could not run it at once.
++ */
++static inline bool flow_is_wakeup(int flags)
++{
++	return flags & (ENQUEUE_WAKEUP | FLOW_ENQ_BACK);
++}
++
++/*
++ * A task that runs in short bursts and wakes up while every CPU computes would
++ * get a CPU at the next check anyway, so the first hog among @cpu and a few
++ * random CPUs is interrupted right away. Returns whether one was.
++ */
++static bool flow_preempt_hog(struct task_struct *p, int cpu, bool pinned, int flags)
++{
++	u64 now;
++	int i;
++
++	if (!flow_is_wakeup(flags) || p->flow.burst_avg >= FLOW_SLICE_MAX_NS)
++		return false;
++
++	now = flow_now();
++	for (i = 0; !flow_runs_hog(cpu, p, now); i++) {
++		if (pinned || i >= FLOW_VICTIM_PROBES)
++			return false;
++		cpu = flow_any_cpu(p, cpu_active_mask, cpu_online_mask);
++		if (cpu >= nr_cpu_ids)
++			return false;
++	}
++	flow_kick_preempt(cpu);
++	flow_count(FLOW_STAT_PREEMPT);
++	return true;
++}
++
++/* ---- Due times ----------------------------------------------------------- */
++
++/* @p was just queued at @now, and flow_check_due() checks when it starts. */
++static inline void flow_note_queued(struct task_struct *p, u64 now)
++{
++	p->flow.due = now + flow_allowed_wait(&p->flow);
++}
++
++/*
++ * @p starts at @now. Count a miss if it waited past its due time, apart for
++ * latency critical tasks, as those should never miss. Returns whether one did.
++ */
++static bool flow_check_due(struct task_struct *p, u64 now)
++{
++	u64 due = p->flow.due;
++
++	p->flow.due = 0;
++	if (!due || !time_after64(now, due))
++		return false;
++	if (!flow_is_urgent(p)) {
++		flow_count(FLOW_STAT_MISSED_OTHER);
++		return false;
++	}
++	flow_count(FLOW_STAT_MISSED_URGENT);
++	return true;
++}
++
++/*
++ * Make the due timer go off early enough for a task that is @due, unless it
++ * already does. Of two enqueues that race to set it, the one that loses leaves
++ * it to the other, and the timer finds the later task when it goes off.
++ */
++static void flow_arm_due(u64 due)
++{
++	u64 at = due - FLOW_DUE_LEAD_NS;
++	u64 armed = atomic64_read(&flow_due.armed);
++
++	if (armed && !time_after64(armed, at))
++		return;
++	if (atomic64_cmpxchg(&flow_due.armed, armed, at) == armed)
++		hrtimer_start(&flow_due.timer, ns_to_ktime(at), HRTIMER_MODE_ABS);
++}
++
++/*
++ * The slice of a latency critical task that starts at @now after it was due.
++ * It ends by the time the due timer goes off, so that it does not make the next
++ * such task late as well, and the queue is looked at once for tasks that can no
++ * longer be on time, see flow_move_back_late().
++ */
++static u32 flow_late_slice(u32 slice, u64 now)
++{
++	WRITE_ONCE(flow_due.late, 1);
++	return flow_cap_slice(slice, atomic64_read(&flow_due.armed), now);
++}
++
++/*
++ * Tasks at the head of the shared queue that are past their due time cannot be
++ * on time any more, and would make those behind them late too. Each is moved
++ * back by the wait it is allowed and is due again after that. The due time it
++ * passed counts as a miss. A task is moved back once before it runs, so it
++ * cannot starve.
++ */
++static void flow_move_back_late(void)
++{
++	struct task_struct *p, *next;
++	int seen = 0;
++	u64 now;
++
++	if (!READ_ONCE(flow_due.late) || !xchg(&flow_due.late, 0))
++		return;
++	now = flow_now();
++	raw_spin_lock(&flow_shared.lock);
++	for (p = flow_queue_first(&flow_shared); p && seen < FLOW_AHEAD_DEPTH; p = next, seen++) {
++		struct sched_flow_entity *f = &p->flow;
++
++		next = flow_queue_next(p);
++		if (flow_has_flag(p, FLOW_F_MOVED_BACK) || !f->due || !time_after64(now, f->due))
++			continue;
++		f->flags |= FLOW_F_MOVED_BACK;
++		flow_check_due(p, now);
++		flow_note_queued(p, now);
++		flow_queue_unlink(&flow_shared, p);
++		f->deadline += flow_allowed_wait(f);
++		flow_queue_link(&flow_shared, p);
++	}
++	raw_spin_unlock(&flow_shared.lock);
++}
++
++/* Hand @p, which this CPU holds and which is on @src, to the CPU of @dst. */
++static void flow_hand_over(struct rq *src, struct task_struct *p, struct rq *dst)
++{
++	raw_spin_lock(&src->lock);
++	if (!flow_still_held(p)) {
++		raw_spin_unlock(&src->lock);
++		return;
++	}
++	if (src == dst) {
++		flow_unqueue(p);
++		flow_insert_local(src, p, 0);
++	} else {
++		flow_move_task(src, p, dst, 0);
++	}
++	raw_spin_unlock(&dst->lock);
++}
++
++/*
++ * Every latency critical task among the first of the shared queue that is about
++ * to be due gets a victim to give up its CPU, and goes to the local list of that
++ * CPU, so that the CPU does not take whatever heads the queue instead. Only a
++ * task that is not latency critical itself is a victim here, or the miss would
++ * just move to it.
++ */
++static enum hrtimer_restart flow_due_fn(struct hrtimer *timer)
++{
++	struct {
++		struct flow_victim	v;
++		struct task_struct	*p;	/* not set if it cannot run there */
++		struct rq		*rq;
++	} found[FLOW_AHEAD_DEPTH];
++	int seen = 0, nr = 0, i;
++	struct task_struct *p, *next_p;
++	u64 now = flow_now(), next = 0;
++
++	atomic64_set(&flow_due.armed, 0);
++	raw_spin_lock(&flow_shared.lock);
++	for (p = flow_queue_first(&flow_shared); p && seen < FLOW_AHEAD_DEPTH; p = next_p, seen++) {
++		u64 due = p->flow.due;
++
++		next_p = flow_queue_next(p);
++		if (!flow_is_urgent(p) || !due)
++			continue;
++		if (time_after64(due, now + FLOW_DUE_LEAD_NS)) {
++			if (!next || time_before64(due, next))
++				next = due;
++			continue;
++		}
++		if (!flow_claim_victim_for(p, task_cpu(p), false, flow_urgent_score(),
++					   &found[nr].v))
++			continue;
++		found[nr].p = NULL;
++		if (flow_task_fits(p, found[nr].v.cpu)) {
++			found[nr].p = p;
++			found[nr].rq = task_rq(p);
++			flow_hold(&flow_shared, p);
++		}
++		nr++;
++	}
++	raw_spin_unlock(&flow_shared.lock);
++
++	for (i = 0; i < nr; i++) {
++		if (found[i].p)
++			flow_hand_over(found[i].rq, found[i].p, cpu_rq(found[i].v.cpu));
++		flow_preempt_victim(&found[i].v);
++	}
++	if (next)
++		flow_arm_due(next);
++	return HRTIMER_NORESTART;
++}
++
++/* ---- Waiting tasks ------------------------------------------------------- */
++
++/*
++ * The first task that waits for @cpu alone owns that CPU, see flow_owns_cpu(),
++ * and is latency critical. A task that may run elsewhere then gives the CPU to
++ * it, whatever their deadlines.
++ */
++static bool flow_owner_waits(int cpu)
++{
++	struct flow_cpu *fc = flow_cpu(cpu);
++	struct task_struct *p;
++	bool waits;
++
++	if (!atomic_read(&fc->nr_pinned) || !flow_queue_nr(&fc->pinned))
++		return false;
++	raw_spin_lock(&fc->pinned.lock);
++	p = flow_queue_first(&fc->pinned);
++	waits = p && flow_owns_cpu(p) && flow_is_urgent(p);
++	raw_spin_unlock(&fc->pinned.lock);
++	return waits;
++}
++
++/*
++ * A task of @q that can run on @cpu is due before @deadline. The first few are
++ * looked at, so that one that may only run on other CPUs does not hide those
++ * behind it.
++ */
++static bool flow_queued_ahead(struct flow_queue *q, u64 deadline, int cpu)
++{
++	struct task_struct *p;
++	bool found = false;
++	int seen = 0;
++
++	if (!flow_queue_nr(q))
++		return false;
++	raw_spin_lock(&q->lock);
++	for (p = flow_queue_first(q); p && !found; p = flow_queue_next(p)) {
++		if (!time_before64(p->flow.deadline, deadline) || seen++ >= FLOW_AHEAD_DEPTH)
++			break;
++		found = flow_task_fits(p, cpu);
++	}
++	raw_spin_unlock(&q->lock);
++	return found;
++}
++
++static bool flow_due_ahead(int cpu, u64 deadline)
++{
++	return flow_queued_ahead(&flow_cpu(cpu)->pinned, deadline, cpu) ||
++	       flow_queued_ahead(&flow_shared, deadline, cpu);
++}
++
++/*
++ * End the slice of @p, which runs on @cpu, for a task that waits: once @p had a
++ * minimum slice, for one that is due before @p was when it started, and at once
++ * for the owner of the CPU if @p may run elsewhere. Failing that, a long slice
++ * is cut short to what @p would get now while a bound task waits, as that one
++ * cannot go elsewhere.
++ */
++static void flow_check_curr(struct task_struct *p, int cpu)
++{
++	if ((!flow_is_pinned(p) && flow_owner_waits(cpu)) ||
++	    (flow_ran(p) >= FLOW_SLICE_MIN_NS && flow_due_ahead(cpu, p->flow.deadline)))
++		p->flow.slice = 0;
++	else if (atomic_read(&flow_cpu(cpu)->nr_pinned))
++		flow_cut_slice(p, cpu, flow_budget_slice(flow_nr_waiting(cpu)));
++}
++
++static void flow_check_cpu(int cpu)
++{
++	struct rq *rq = cpu_rq(cpu);
++	struct task_struct *curr;
++	struct rq_flags rf;
++
++	if ((!flow_queue_nr(&flow_shared) && !flow_queue_nr(&flow_cpu(cpu)->pinned)) ||
++	    READ_ONCE(rq->curr) == rq->idle)
++		return;
++
++	rq_lock(rq, &rf);
++	curr = rq->curr;
++	if (rq->cfs.curr && flow_task_queued(curr) && !flow_cpu(cpu)->in_balance) {
++		update_rq_clock(rq);
++		flow_update_curr(rq);
++		flow_check_curr(curr, cpu);
++		if (!curr->flow.slice)
++			resched_curr(rq);
++	}
++	rq_unlock(rq, &rf);
++}
++
++/*
++ * The original looks at the running task of every CPU at each tick. Here a
++ * timer does so every millisecond while tasks wait, which is the same as that
++ * with 1000 ticks a second, whatever the tick rate of the kernel.
++ */
++static enum hrtimer_restart flow_check_fn(struct hrtimer *timer)
++{
++	int cpu;
++
++	for_each_cpu(cpu, cpu_active_mask)
++		if (!cpu_isolated(cpu))
++			flow_check_cpu(cpu);
++
++	if (!flow_tasks_wait()) {
++		/* Orders the store before the second look, see flow_queue_task(). */
++		smp_store_mb(flow_check.armed, 0);
++		if (!flow_tasks_wait() || xchg(&flow_check.armed, 1))
++			return HRTIMER_NORESTART;
++	}
++	hrtimer_forward_now(timer, ns_to_ktime(FLOW_CHECK_NS));
++	return HRTIMER_RESTART;
++}
++
++/* ---- Enqueue ------------------------------------------------------------- */
++
++static void flow_clear_pinned(struct task_struct *p)
++{
++	int cpu = p->flow.pinned_cpu;
++
++	if (cpu < 0)
++		return;
++	p->flow.pinned_cpu = -1;
++	atomic_dec(&flow_cpu(cpu)->nr_pinned);
++}
++
++/* Count @p as waiting for @cpu alone. */
++static void flow_mark_pinned(struct task_struct *p, int cpu)
++{
++	if (p->flow.pinned_cpu == cpu)
++		return;
++	flow_clear_pinned(p);
++	p->flow.pinned_cpu = cpu;
++	atomic_inc(&flow_cpu(cpu)->nr_pinned);
++}
++
++static bool flow_take_grant(struct flow_cpu *fc)
++{
++	s64 clk = atomic64_read(&fc->grant_clk);
++	u64 now = flow_now(), next;
++
++	do {
++		if (!flow_spend_grant(clk, now, &next))
++			return false;
++	} while (!atomic64_try_cmpxchg(&fc->grant_clk, &clk, next));
++	return true;
++}
++
++/*
++ * Take a grant on @cpu for a kernel thread bound to it. It has no other CPU to
++ * go to, so it does not matter when the task there stops, and a grant that was
++ * @handed_back still holds, as it is paid for. The CPU stops being a victim, so
++ * that no wakeup takes it over before the thread ran. An idle CPU needs no
++ * grant and is woken up as usual.
++ */
++static bool flow_grant_bound(int cpu, bool handed_back)
++{
++	struct flow_cpu *fc = flow_cpu(cpu);
++
++	if (atomic64_read(&fc->idle_clk) || READ_ONCE(fc->lat_cri) >= flow_urgent_score())
++		return false;
++	if (!handed_back && !flow_take_grant(fc))
++		return false;
++	flow_clear_victim(fc);
++	return true;
++}
++
++/*
++ * Threads such as ksoftirqd and the workqueue workers finish work that user
++ * tasks wait for, in runs that are usually very short. Put @p, a kernel thread
++ * with short bursts that was just woken up, straight onto the CPU of a task that
++ * is not latency critical, for at most FLOW_GRANT_NS: its own CPU when it is
++ * bound to one, else a victim. The budget of each CPU bounds how much such
++ * threads can run ahead of its other tasks. When a realtime task takes that CPU
++ * at the same time, a thread that is not bound is handed back and queued, as
++ * another grant would spend the budget over and over, and a bound one keeps the
++ * grant. Returns false if @p still has to be queued.
++ */
++static bool flow_grant(struct rq *rq, struct task_struct *p, int cpu, bool pinned, int flags,
++		       bool handed_back)
++{
++	int insert = FLOW_ENQ_PREEMPT;
++	struct flow_victim v;
++
++	if (!(p->flags & PF_KTHREAD) || (handed_back && !pinned))
++		return false;
++	if (!handed_back && (!flow_is_wakeup(flags) || p->flow.burst_avg >= FLOW_GRANT_NS))
++		return false;
++
++	if (pinned) {
++		if (!flow_grant_bound(cpu, handed_back))
++			return false;
++	} else {
++		if (!flow_pick_victim(p, cpu, false, flow_urgent_score(), &v) ||
++		    !flow_take_grant(flow_cpu(v.cpu)) || !flow_claim_victim(&v))
++			return false;
++		cpu = v.cpu;
++		insert |= FLOW_ENQ_IMMED;
++	}
++
++	p->flow.flags |= FLOW_F_GRANTED;
++	p->flow.slice = FLOW_GRANT_NS;
++	if (cpu == cpu_of(rq)) {
++		flow_insert_local(rq, p, insert);
++	} else {
++		p->flow.target_cpu = cpu;
++		p->flow.move_flags = insert;
++		list_add_tail(&p->flow.list, &flow_cpu(cpu_of(rq))->deferred);
++	}
++	flow_count(FLOW_STAT_PREEMPT);
++	return true;
++}
++
++/* @cpu runs a task that may also run elsewhere, and on one of @cpus. */
++static bool flow_runs_movable(int cpu, const struct cpumask *cpus)
++{
++	struct task_struct *curr;
++	bool movable;
++
++	rcu_read_lock();
++	curr = task_rcu_dereference(&cpu_rq(cpu)->curr);
++	movable = curr && !is_idle_task(curr) && !flow_is_pinned(curr) &&
++		  cpumask_intersects(cpus, &curr->cpus_allowed);
++	rcu_read_unlock();
++	return movable;
++}
++
++/*
++ * The latency critical owner of @cpu woke up while another task runs there. If
++ * that task may run elsewhere and a CPU is idle, it is interrupted right away
++ * and moves to the idle CPU when it is queued again. When every CPU is busy, it
++ * gives way at the next check instead.
++ */
++static bool flow_evict_for_owner(int cpu)
++{
++	if (cpumask_empty(&flow_idle_cpus) || !flow_runs_movable(cpu, cpu_online_mask))
++		return false;
++	flow_kick_preempt(cpu);
++	flow_count(FLOW_STAT_PREEMPT);
++	return true;
++}
++
++/*
++ * @p was just queued for @cpu. Wake up an idle CPU for it, or failing that,
++ * interrupt a hog or ask a victim to give up its CPU. A latency critical task in
++ * the shared queue is also watched by the due timer, in case it still waits when
++ * it is due.
++ */
++static void flow_find_cpu_for(struct task_struct *p, int cpu, bool pinned, int flags)
++{
++	bool searched = flow_take_flag(p, FLOW_F_SEARCHED);
++	bool urgent = flow_is_urgent(p);
++	struct flow_victim v;
++
++	if (flow_kick_idle(p, cpu, pinned, searched))
++		return;
++	if (urgent && flow_is_wakeup(flags) && flow_owns_cpu(p) && flow_evict_for_owner(cpu))
++		return;
++	if (urgent && !pinned)
++		flow_arm_due(p->flow.due);
++	if (flow_preempt_hog(p, cpu, pinned, flags))
++		return;
++	if (flow_claim_victim_for(p, cpu, pinned, p->flow.lat_cri, &v))
++		flow_preempt_victim(&v);
++}
++
++/*
++ * Score @p and put it into the queue that serves it. The slice is cut to size
++ * when the task starts, see flow_start().
++ */
++static void flow_enqueue(struct rq *rq, struct task_struct *p, int flags)
++{
++	bool handed_back = flow_take_flag(p, FLOW_F_GRANTED) && (flags & FLOW_ENQ_AGAIN);
++	bool pinned = flow_is_pinned(p);
++	int cpu = cpu_of(rq);
++
++	/* After an affinity change, a task is queued before it is migrated. */
++	if (!flow_task_fits(p, cpu))
++		cpu = cpumask_first(&p->cpus_allowed);
++
++	flow_score_task(p);
++	flow_note_queued(p, flow_now());
++	p->flow.slice = FLOW_SLICE_BOOST_NS;
++	if (flow_grant(rq, p, cpu, pinned, flags, handed_back))
++		return;
++
++	if (pinned) {
++		flow_mark_pinned(p, cpu);
++		flow_queue_task(&flow_cpu(cpu)->pinned, p);
++	} else {
++		flow_clear_pinned(p);
++		flow_queue_task(&flow_shared, p);
++	}
++
++	/*
++	 * The last task of a CPU that goes idle is one that may no longer run
++	 * there, as flow_dispatch() keeps any other, and is about to be migrated.
++	 * Waking up another CPU would only migrate it twice.
++	 */
++	if (!(flags & FLOW_ENQ_LAST))
++		flow_find_cpu_for(p, cpu, pinned, flags);
++}
++
++/* An open CPU may run @p. */
++static bool flow_may_run(const struct task_struct *p)
++{
++	int cpu;
++
++	for_each_cpu(cpu, &p->cpus_allowed)
++		if (flow_cpu_open(cpu))
++			return true;
++	return false;
++}
++
++/*
++ * Find a place for @p, which is runnable on @rq and in no queue. A wakeup that
++ * already has a CPU goes to its local list. So does every task of a CPU that is
++ * not open, where flow no longer decides and the tasks are pushed away one by
++ * one as they are picked, and a task that no open CPU may run.
++ */
++static void flow_place(struct rq *rq, struct task_struct *p, int flags)
++{
++	bool direct = flow_take_flag(p, FLOW_F_DIRECT);
++	bool takes_over = flow_take_flag(p, FLOW_F_TAKES_OVER);
++
++	p->flow.flags &= ~FLOW_F_IMMED;
++	if (!flow_cpu_open(cpu_of(rq)) || !flow_may_run(p)) {
++		p->flow.slice = FLOW_SLICE_BOOST_NS;
++		flow_insert_local(rq, p, 0);
++	} else if (direct) {
++		flow_insert_local(rq, p, FLOW_ENQ_IMMED | (takes_over ? FLOW_ENQ_PREEMPT : 0));
++	} else {
++		flow_enqueue(rq, p, flags);
++	}
++}
++
++/*
++ * Queue the tasks in the local list of @rq again that had to run at once but
++ * have another task before them, or all of them when a higher class took the
++ * CPU, as they would wait behind it.
++ */
++static void flow_hand_back(struct rq *rq)
++{
++	struct flow_cpu *fc = flow_cpu(cpu_of(rq));
++	bool all = fc->release, open = flow_rq_open(rq, false);
++	struct task_struct *p, *next;
++	LIST_HEAD(tasks);
++
++	fc->hand_back = false;
++	fc->release = false;
++	if (!flow_cpu_open(cpu_of(rq)))
++		return;
++
++	list_for_each_entry_safe(p, next, &fc->local, flow.list) {
++		if (flow_has_flag(p, FLOW_F_IMMED) && !open)
++			p->flow.flags |= FLOW_F_BACK;
++		/* Only the first one can run at once. */
++		open = false;
++		if (all || flow_has_flag(p, FLOW_F_BACK))
++			list_move_tail(&p->flow.list, &tasks);
++	}
++	list_for_each_entry_safe(p, next, &tasks, flow.list) {
++		list_del_init(&p->flow.list);
++		flow_place(rq, p, FLOW_ENQ_AGAIN |
++				  (flow_take_flag(p, FLOW_F_BACK) ? FLOW_ENQ_BACK : 0));
++	}
++}
++
++static inline bool flow_has_deferred(const struct flow_cpu *fc)
++{
++	return fc->hand_back || fc->release || !list_empty(&fc->deferred);
++}
++
++/*
++ * Do what an enqueue on @rq put off, as it may have to drop the lock: send
++ * tasks to the CPUs that were found for them and hand others back. This ends,
++ * as only the limited budget for grants keeps it going. It runs once a wakeup
++ * is complete, or after a CPU switched tasks.
++ */
++static void flow_run_deferred(struct rq *rq)
++{
++	struct flow_cpu *fc = flow_cpu(cpu_of(rq));
++
++	while (flow_has_deferred(fc)) {
++		struct task_struct *p;
++		struct rq *dst;
++		int flags;
++
++		p = list_first_entry_or_null(&fc->deferred, struct task_struct, flow.list);
++		if (!p) {
++			flow_hand_back(rq);
++			continue;
++		}
++		list_del_init(&p->flow.list);
++		flags = p->flow.move_flags;
++		p->flow.move_flags = 0;
++		dst = cpu_rq(p->flow.target_cpu);
++		p->flow.target_cpu = -1;
++		if (!flow_cpu_open(cpu_of(dst))) {
++			flow_place(rq, p, 0);
++			continue;
++		}
++		flow_move_task(rq, p, dst, flags);
++		raw_spin_unlock(&dst->lock);
++		raw_spin_lock(&rq->lock);
++	}
++}
++
++/*
++ * @p wakes up, which starts a new burst. The wakeup is activated by the CPU that
++ * asks for it, so the task running here is the waker, unless the wakeup comes
++ * from an interrupt, which that task has no part in.
++ */
++static void flow_note_wakeup(struct task_struct *p)
++{
++	struct sched_flow_entity *waker = &current->flow;
++
++	flow_restart_burst(&p->flow);
++	if (!in_task() || !current->pid)
++		return;
++	flow_note_event(&waker->wake_clk, &waker->wake_hz, flow_now());
++	p->flow.lat_cri_waker = waker->lat_cri;
++	waker->lat_cri_wakee = p->flow.lat_cri;
++}
++
++/*
++ * Keep the counts and lists that other parts of the kernel have of the queued
++ * tasks of the class. Flow does not read them.
++ */
++static void flow_tell_enqueue(struct rq *rq, struct task_struct *p, int flags)
++{
++	schedtune_enqueue_task(p, cpu_of(rq));
++	if (p->in_iowait)
++		cpufreq_update_util(rq, SCHED_CPUFREQ_IOWAIT);
++	update_stats_enqueue(&rq->cfs, &p->se, flags);
++#ifdef OPLUS_FEATURE_SCHED_ASSIST
++	enqueue_ux_thread(rq, p);
++#endif
++}
++
++static void flow_tell_dequeue(struct rq *rq, struct task_struct *p, int flags)
++{
++	schedtune_dequeue_task(p, cpu_of(rq));
++	update_stats_dequeue(&rq->cfs, &p->se, flags);
++#ifdef OPLUS_FEATURE_SCHED_ASSIST
++	dequeue_ux_thread(rq, p);
++#endif
++#ifdef CONFIG_OPLUS_FEATURE_AUDIO_OPT
++	if (flags & DEQUEUE_SLEEP)
++		sched_assist_update_record(p, p->se.sum_exec_runtime -
++					   p->se.prev_sum_exec_runtime, TST_EXEC);
++#endif
++}
++
++static void flow_enqueue_task(struct rq *rq, struct task_struct *p, int flags)
++{
++	struct flow_cpu *fc = flow_cpu(cpu_of(rq));
++	struct cfs_rq *cfs_rq = &rq->cfs;
++	bool wakeup = !p->on_rq;
++
++	flow_tell_enqueue(rq, p, flags);
++	p->se.on_rq = 1;
++	cfs_rq->nr_running++;
++	cfs_rq->h_nr_running++;
++	add_nr_running(rq, 1);
++
++	if (p->flow.move_flags) {
++		flow_insert_local(rq, p, p->flow.move_flags);
++		p->flow.move_flags = 0;
++	} else if ((flags & ENQUEUE_RESTORE) && task_current(rq, p)) {
++		/* It goes on running, see flow_set_next(). */
++		flow_insert_local(rq, p, 0);
++	} else {
++		if (wakeup && (flags & ENQUEUE_WAKEUP))
++			flow_note_wakeup(p);
++		flow_place(rq, p, flags);
++	}
++
++	/* A wakeup is followed by task_woken_fair(). */
++	if (!wakeup && !fc->in_balance && flow_has_deferred(fc))
++		resched_curr(rq);
++}
++
++static void flow_charge(struct task_struct *p)
++{
++	flow_charge_run(&p->flow, flow_task_weight(p), flow_worked(p));
++}
++
++static void flow_dequeue_task(struct rq *rq, struct task_struct *p, int flags)
++{
++	struct cfs_rq *cfs_rq = &rq->cfs;
++
++	flow_unqueue(p);
++	if (p->flow.target_cpu >= 0) {
++		/* It does not get to the CPU that was claimed for it. */
++		flow_kick(p->flow.target_cpu);
++		p->flow.target_cpu = -1;
++	}
++	p->flow.flags &= ~(FLOW_F_DIRECT | FLOW_F_TAKES_OVER | FLOW_F_SEARCHED);
++	p->flow.move_flags = 0;
++	if (task_current(rq, p)) {
++		flow_update_curr(rq);
++		flow_charge(p);
++	}
++	if (!task_on_rq_migrating(p)) {
++		/* A bound task can leave its queue without running. */
++		flow_clear_pinned(p);
++		if (flags & DEQUEUE_SLEEP)
++			flow_end_burst(&p->flow, flow_now());
++	}
++
++	flow_tell_dequeue(rq, p, flags);
++	p->se.on_rq = 0;
++	cfs_rq->nr_running--;
++	cfs_rq->h_nr_running--;
++	sub_nr_running(rq, 1);
++}
++
++/*
++ * Move the queued tasks of @rq, whose CPU is not open, to its local list. That
++ * CPU no longer takes tasks from the queues, and the tasks bound to it would
++ * wait for nobody then, while the CPU itself waits for RCU readers among them.
++ * New tasks do not go to the queues either, see flow_place(). A task that another
++ * CPU holds is on its way already.
++ */
++static void flow_leave_queues(struct rq *rq)
++{
++	struct flow_queue *queues[] = { &flow_shared, &flow_cpu(cpu_of(rq))->pinned };
++	struct task_struct *p, *next;
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(queues); i++) {
++		raw_spin_lock(&queues[i]->lock);
++		for (p = flow_queue_first(queues[i]); p; p = next) {
++			next = flow_queue_next(p);
++			if (task_rq(p) != rq)
++				continue;
++			flow_queue_unlink(queues[i], p);
++			p->flow.queue = NULL;
++			flow_insert_local(rq, p, 0);
++		}
++		raw_spin_unlock(&queues[i]->lock);
++	}
++}
++
++/* Every task of @rq has to be where it is found to be pushed away. */
++static void flow_rq_offline(struct rq *rq)
++{
++	if (flow_cpu_open(cpu_of(rq)))
++		return;
++	__flow_note_idle(rq, false);
++	flow_leave_queues(rq);
++}
++
++/* ---- Wakeup -------------------------------------------------------------- */
++
++/*
++ * @p, which wakes up, gets an idle CPU or one that it takes over, and goes
++ * straight there. Anything else is queued by flow_enqueue().
++ */
++static int flow_select_cpu(struct task_struct *p, int prev_cpu, int sd_flag, int wake_flags)
++{
++	struct sched_flow_entity *f = &p->flow;
++	bool taken = false;
++	int cpu;
++
++	/*
++	 * An exec is no reason to move, as where a task last ran does not decide
++	 * where it runs next.
++	 */
++	if (sd_flag & SD_BALANCE_EXEC)
++		return prev_cpu;
++
++	f->flags &= ~(FLOW_F_SYNC | FLOW_F_IRQ | FLOW_F_GRANTED | FLOW_F_SEARCHED);
++	if (wake_flags & WF_SYNC)
++		f->flags |= FLOW_F_SYNC;
++	if (!in_task())
++		f->flags |= FLOW_F_IRQ;
++
++	cpu = flow_pick_idle_cpu(p, prev_cpu, wake_flags);
++	if (cpu < 0) {
++		cpu = flow_take_over(p);
++		if (cpu < 0) {
++			if (sd_flag & SD_BALANCE_WAKE)
++				f->flags |= FLOW_F_SEARCHED;
++			return prev_cpu;
++		}
++		taken = true;
++		flow_count(FLOW_STAT_PREEMPT);
++	}
++
++	/* The task starts a new burst, so it has not run yet. */
++	flow_restart_burst(f);
++	flow_score_task(p);
++	f->slice = FLOW_SLICE_BOOST_NS;
++	f->flags |= FLOW_F_DIRECT | (taken ? FLOW_F_TAKES_OVER : 0);
++	flow_count(FLOW_STAT_DIRECT);
++	return cpu;
++}
++
++/* ---- Running ------------------------------------------------------------- */
++
++static void flow_start_period(void)
++{
++	hrtimer_start(&flow_period.timer, ns_to_ktime(FLOW_PERIOD_NS), HRTIMER_MODE_REL);
++}
++
++/*
++ * A task starts, which the caller already counted. The period timer may have
++ * stopped because none did, see flow_park_period().
++ */
++static void flow_wake_period(void)
++{
++	smp_mb__after_atomic();
++	if (READ_ONCE(flow_period.parked) && xchg(&flow_period.parked, 0))
++		flow_start_period();
++}
++
++/* Note what the CPU of @rq runs, for others that look for a victim. */
++static void flow_publish_stop(int cpu, const struct sched_flow_entity *f, u64 burst, u32 slice,
++			      u64 now)
++{
++	atomic64_set(&flow_cpu(cpu)->stop_clk,
++		     now + flow_expected_run(f, burst, slice, flow_capacity(cpu)));
++}
++
++/* @p starts to run on @rq. */
++static void flow_start(struct rq *rq, struct task_struct *p)
++{
++	struct sched_flow_entity *f = &p->flow;
++	int cpu = cpu_of(rq);
++	struct flow_cpu *fc = flow_cpu(cpu);
++	u64 now = flow_now();
++	bool late;
++
++	if (!flow_long_burst(f->burst))
++		flow_advance_vtime(f->vtime);
++	flow_clear_pinned(p);
++	f->flags &= ~(FLOW_F_GAVE_WAY | FLOW_F_MOVED_BACK);
++	flow_begin_run(p);
++
++	late = flow_check_due(p, now);
++	WRITE_ONCE(fc->lat_cri, f->lat_cri);
++	/* A grant to a kernel thread comes with a shorter slice. */
++	f->slice = min(f->slice, flow_calc_slice(f, flow_nr_waiting(cpu), flow_capacity(cpu)));
++	if (late)
++		f->slice = flow_late_slice(f->slice, now);
++	flow_time_slice(cpu, f->slice, now);
++	flow_publish_stop(cpu, f, f->burst, f->slice, now);
++	atomic64_set(&fc->idle_clk, 0);
++	atomic64_set(&fc->take_clk, p->flags & PF_KTHREAD ? 0 : now + FLOW_TAKE_RUN_NS);
++	atomic64_set(&fc->burst_clk, now - f->burst);
++
++	/* The samples that flow_period_fn() folds. */
++	if (f->lat_cri > READ_ONCE(fc->max_lat_cri))
++		WRITE_ONCE(fc->max_lat_cri, f->lat_cri);
++	atomic_add(f->lat_cri, &fc->sum_lat_cri);
++	atomic_inc(&fc->nr_started);
++	flow_wake_period();
++
++	WRITE_ONCE(fc->pull, false);
++	if (fc->perf != SCHED_CAPACITY_SCALE)
++		flow_set_perf(rq, SCHED_CAPACITY_SCALE, now);
++}
++
++static void flow_set_next(struct rq *rq, struct task_struct *p, bool first)
++{
++	if (first)
++		WRITE_ONCE(flow_cpu(cpu_of(rq))->end_slice, false);
++	if (p->se.on_rq) {
++		flow_unqueue(p);
++		update_stats_wait_end(&rq->cfs, &p->se);
++		flow_start(rq, p);
++	}
++	update_stats_curr_start(&rq->cfs, &p->se);
++	p->se.prev_sum_exec_runtime = p->se.sum_exec_runtime;
++	rq->cfs.curr = &p->se;
++}
++
++/*
++ * @p, the last task of @rq, moves to the CPU claimed for it, see
++ * flow_move_hog(), as soon as this one switched to the idle task.
++ */
++static void flow_send_hog(struct rq *rq, struct task_struct *p)
++{
++	struct flow_cpu *fc = flow_cpu(cpu_of(rq));
++
++	flow_score_task(p);
++	flow_note_queued(p, flow_now());
++	p->flow.slice = FLOW_SLICE_BOOST_NS;
++	p->flow.target_cpu = fc->hog_target;
++	p->flow.move_flags = 0;
++	list_add_tail(&p->flow.list, &fc->deferred);
++	fc->hog_target = -1;
++}
++
++static void flow_put_prev(struct rq *rq, struct task_struct *p)
++{
++	struct flow_cpu *fc = flow_cpu(cpu_of(rq));
++
++	flow_update_curr(rq);
++	rq->cfs.curr = NULL;
++	if (!p->se.on_rq)
++		return;
++
++	flow_charge(p);
++	flow_count(FLOW_STAT_PREEMPTED);
++	update_stats_wait_start(&rq->cfs, &p->se);
++	/* Only a higher class interrupts a slice. */
++	if (fc->hog_target >= 0)
++		flow_send_hog(rq, p);
++	else if (!p->flow.slice)
++		flow_place(rq, p, fc->goes_idle ? FLOW_ENQ_LAST : 0);
++	else if (flow_has_flag(p, FLOW_F_IMMED))
++		flow_place(rq, p, FLOW_ENQ_AGAIN);
++	else
++		flow_insert_local(rq, p, FLOW_ENQ_HEAD);
++}
++
++/*
++ * The current task calls sched_yield(), as threads do while they spin waiting
++ * for another one. When a task that is due before it waits, it gives the CPU
++ * up, and otherwise it keeps the CPU and its slice. Handing it to every task
++ * that waits, however late that is due, would cost a switch each time. Either
++ * way the time it spent spinning is charged, but up to a limit it does not count
++ * toward its burst.
++ */
++static void flow_yield(struct rq *rq)
++{
++	struct task_struct *p = rq->curr;
++	int cpu = cpu_of(rq);
++	u64 ran;
++
++	update_rq_clock(rq);
++	flow_update_curr(rq);
++	rq_clock_skip_update(rq);
++
++	ran = flow_worked(p);
++	flow_charge(p);
++	flow_begin_run(p);
++	flow_forgive_yield(&p->flow, ran);
++	atomic64_set(&flow_cpu(cpu)->burst_clk, flow_now() - p->flow.burst);
++	if (flow_due_ahead(cpu, p->flow.deadline)) {
++		p->flow.flags |= FLOW_F_GAVE_WAY;
++		p->flow.slice = 0;
++		flow_count(FLOW_STAT_GAVE_WAY);
++	}
++}
++
++/* The tick is only a second look at the slice, see flow_slice_fn(). */
++static void flow_task_tick(struct rq *rq, struct task_struct *curr)
++{
++	u64 now = flow_now();
++
++	if (now - flow_cpu(cpu_of(rq))->perf_clk >= FLOW_PERF_REFRESH_NS)
++		flow_set_perf(rq, SCHED_CAPACITY_SCALE, now);
++	flow_update_curr(rq);
++	if (!curr->flow.slice)
++		resched_curr(rq);
++}
++
++/* ---- Dispatch ------------------------------------------------------------ */
++
++/*
++ * Take the first task of @q that can run on @rq to its local list. If a wakeup
++ * takes the CPU at the same moment, the task would wait there where no other
++ * CPU can take it, so it is handed back then. The lock of @rq is dropped for a
++ * task that belongs to another runqueue.
++ */
++static bool flow_take_first(struct flow_queue *q, struct rq *rq)
++{
++	struct task_struct *p;
++	struct rq *src;
++
++retry:
++	if (!flow_queue_nr(q))
++		return false;
++	raw_spin_lock(&q->lock);
++	for (p = flow_queue_first(q); p; p = flow_queue_next(p)) {
++		src = task_rq(p);
++		if (src == rq) {
++			flow_queue_unlink(q, p);
++			raw_spin_unlock(&q->lock);
++			p->flow.queue = NULL;
++			flow_insert_local(rq, p, FLOW_ENQ_IMMED);
++			return true;
++		}
++		if (flow_task_fits(p, cpu_of(rq)))
++			break;
++	}
++	if (!p) {
++		raw_spin_unlock(&q->lock);
++		return false;
++	}
++	flow_hold(q, p);
++	raw_spin_unlock(&q->lock);
++
++	raw_spin_unlock(&rq->lock);
++	raw_spin_lock(&src->lock);
++	if (flow_still_held(p)) {
++		flow_move_task(src, p, rq, FLOW_ENQ_IMMED);
++		return true;
++	}
++	raw_spin_unlock(&src->lock);
++	raw_spin_lock(&rq->lock);
++	goto retry;
++}
++
++/*
++ * Tasks bound to the CPU of @rq cannot run anywhere else, so they go before
++ * those of the shared queue, unless one there is due more than a maximum slice
++ * before them. Without that limit, CPUs that always have a bound task waiting
++ * would starve the rest. A latency critical owner of the CPU goes first in any
++ * case.
++ */
++static bool flow_take_waiting(struct rq *rq)
++{
++	int cpu = cpu_of(rq);
++	struct flow_queue *pinned = &flow_cpu(cpu)->pinned;
++	struct task_struct *p = NULL;
++	u64 deadline = 0;
++
++	if (flow_queue_nr(pinned)) {
++		raw_spin_lock(&pinned->lock);
++		p = flow_queue_first(pinned);
++		if (p)
++			deadline = p->flow.deadline;
++		raw_spin_unlock(&pinned->lock);
++	}
++	if (p && !flow_owner_waits(cpu) &&
++	    flow_queued_ahead(&flow_shared, deadline - FLOW_SLICE_MAX_NS, cpu) &&
++	    flow_take_first(&flow_shared, rq))
++		return true;
++	return flow_take_first(pinned, rq) || flow_take_first(&flow_shared, rq);
++}
++
++/*
++ * A hog that ran for @burst since it woke up and used up its slice on @cpu, one
++ * of the fastest, gives it up for an idle slower one, as no whole core of the
++ * fastest kind is idle for the tasks that wake up. It is charged for the work it
++ * gets done there, so it loses no ground.
++ */
++static bool flow_hog_leaves(u64 burst, int cpu)
++{
++	if (!flow_long_burst(burst) || flow_capacity(cpu) != SCHED_CAPACITY_SCALE ||
++	    flow_fast_core_idle() ||
++	    !cpumask_intersects(&flow_caps.cpus[FLOW_CAP_BELOW_TOP], &flow_idle_cpus))
++		return false;
++	atomic64_set(&flow_caps.left_clk, flow_now());
++	return true;
++}
++
++/*
++ * @p, the task on @cpu that ran for @burst since it woke up, should move to
++ * another kind of CPU.
++ */
++static bool flow_hog_moves(const struct task_struct *p, u64 burst, int cpu)
++{
++	return READ_ONCE(flow_caps.differ) && !flow_is_pinned(p) &&
++	       (READ_ONCE(flow_cpu(cpu)->pull) || flow_hog_leaves(burst, cpu));
++}
++
++/*
++ * Claim a whole idle core among the fastest for @p, as long as another one is
++ * left idle for the tasks that wake up. A CPU that was claimed in vain is woken
++ * up, which puts it back among the idle ones.
++ */
++static int flow_claim_spare_fast_core(struct task_struct *p, int prev_cpu)
++{
++	int cpu = flow_pick_among(p, prev_cpu, 0, &flow_caps.cpus[FLOW_CAP_TOP], true);
++
++	if (cpu < 0 || flow_fast_core_idle())
++		return cpu;
++	flow_kick(cpu);
++	return -EBUSY;
++}
++
++/*
++ * Nothing waits for the CPU of @rq, but its task @p did not keep it, see
++ * flow_hog_moves(). It goes to a spare core of the fastest kind if it was pulled
++ * up, or else to an idle slower CPU. When none can be claimed after all, it
++ * starts over here. Returns whether it does.
++ */
++static bool flow_move_hog(struct rq *rq, struct task_struct *p)
++{
++	int cpu = cpu_of(rq), target = -EBUSY;
++
++	if (!flow_task_queued(p) || !flow_task_fits(p, cpu))
++		return false;
++	if (READ_ONCE(flow_cpu(cpu)->pull))
++		target = flow_claim_spare_fast_core(p, cpu);
++	else if (flow_hog_leaves(p->flow.burst + flow_worked(p), cpu))
++		target = flow_pick_in_caps(p, cpu, 0, false);
++	if (target >= 0) {
++		flow_cpu(cpu)->hog_target = target;
++		return false;
++	}
++
++	flow_charge(p);
++	flow_count(FLOW_STAT_PREEMPTED);
++	flow_score_task(p);
++	p->flow.slice = FLOW_SLICE_BOOST_NS;
++	flow_start(rq, p);
++	return true;
++}
++
++/*
++ * Let the current task of @rq, @p, keep the CPU with a fresh slice if it still
++ * wants to run. Its run goes on, so its deadline is refreshed from the virtual
++ * time it reached so far. Unless @always is set, it only does so while no waiting
++ * task is due before it, not right after it gave way in sched_yield() or used up
++ * a grant, and not while the owner of the CPU waits and it could run elsewhere.
++ * A hog that should move to another kind of CPU never does.
++ */
++static bool flow_keep(struct rq *rq, struct task_struct *p, bool always)
++{
++	struct sched_flow_entity *f = &p->flow;
++	int cpu = cpu_of(rq);
++	u64 ran, burst, vtime, deadline, now;
++
++	if (!flow_task_queued(p) || !flow_task_fits(p, cpu))
++		return false;
++	if (!always && (flow_take_flag(p, FLOW_F_GAVE_WAY | FLOW_F_GRANTED) ||
++			(!flow_is_pinned(p) && flow_owner_waits(cpu))))
++		return false;
++
++	ran = flow_worked(p);
++	burst = f->burst + ran;
++	if (flow_hog_moves(p, burst, cpu))
++		return false;
++	vtime = f->vtime + flow_charge_for(flow_task_weight(p), ran, burst);
++	deadline = vtime + flow_deadline_offset(f, burst);
++	if (!always && flow_due_ahead(cpu, deadline))
++		return false;
++
++	if (!flow_long_burst(burst))
++		flow_advance_vtime(vtime);
++	f->deadline = deadline;
++	f->slice = flow_calc_slice(f, flow_nr_waiting(cpu), flow_capacity(cpu));
++	now = flow_now();
++	flow_publish_stop(cpu, f, burst, f->slice, now);
++	flow_time_slice(cpu, f->slice, now);
++	flow_count(FLOW_STAT_KEEP);
++	return true;
++}
++
++/*
++ * The CPU of @rq needs a task: @prev again or one that waits. Returns whether
++ * @prev keeps the CPU. Any other task is on the local list afterwards.
++ */
++static bool flow_dispatch(struct rq *rq, struct task_struct *prev)
++{
++	flow_move_back_late();
++	if (flow_keep(rq, prev, false))
++		return true;
++	if (flow_take_waiting(rq)) {
++		flow_count(FLOW_STAT_DISPATCHED);
++		return false;
++	}
++	return flow_keep(rq, prev, true) || flow_move_hog(rq, prev);
++}
++
++/*
++ * The CPU of @rq is not open and only runs what is on its local list, and @prev,
++ * even if that may not run there any more, as it has to be the current task to be
++ * pushed away. Whoever pushes the tasks away relies on getting one as long as
++ * there is any, so this waits for a CPU that is about to take one of them and
++ * needs the lock for that. Returns whether @prev goes on.
++ */
++static bool flow_wait_closed(struct rq *rq, struct task_struct *prev, struct rq_flags *rf)
++{
++	struct flow_cpu *fc = flow_cpu(cpu_of(rq));
++
++	if (flow_task_queued(prev)) {
++		prev->flow.slice = FLOW_SLICE_BOOST_NS;
++		return true;
++	}
++	while (rq->cfs.h_nr_running && list_empty(&fc->local)) {
++		rq_unlock(rq, rf);
++		cpu_relax();
++		rq_lock(rq, rf);
++		update_rq_clock(rq);
++		flow_leave_queues(rq);
++	}
++	return false;
++}
++
++/*
++ * Choose what @rq runs after @prev, which keeps the CPU while it has a slice
++ * left, and the local list comes before the queues. Returns whether @prev goes
++ * on. Any other task is the first of the local list then. The lock of @rq may
++ * have been dropped in between.
++ */
++static bool flow_balance(struct rq *rq, struct task_struct *prev, struct rq_flags *rf)
++{
++	struct flow_cpu *fc = flow_cpu(cpu_of(rq));
++	bool keep = false;
++
++	fc->in_balance = true;
++	fc->released = false;
++	if (!flow_cpu_open(cpu_of(rq)))
++		flow_leave_queues(rq);
++	if (prev->sched_class == &fair_sched_class)
++		flow_update_curr(rq);
++	if (flow_task_queued(prev) && prev->flow.slice) {
++		keep = true;
++	} else if (list_empty(&fc->local)) {
++		if (flow_cpu_open(cpu_of(rq))) {
++			rq_unpin_lock(rq, rf);
++			keep = flow_dispatch(rq, prev);
++			rq_repin_lock(rq, rf);
++		} else {
++			keep = flow_wait_closed(rq, prev, rf);
++		}
++	}
++	fc->in_balance = false;
++
++	/* Tasks that were put on the local list meanwhile may not be next. */
++	if (!list_empty(&fc->local) && (keep || !list_is_singular(&fc->local)))
++		fc->hand_back = true;
++	return keep;
++}
++
++static struct task_struct *flow_pick_next(struct rq *rq, struct task_struct *prev,
++					  struct rq_flags *rf)
++{
++	struct flow_cpu *fc = flow_cpu(cpu_of(rq));
++	unsigned int others = flow_nr_others(rq);
++	struct task_struct *p;
++
++	fc->goes_idle = false;
++	if (flow_balance(rq, prev, rf))
++		p = prev;
++	else
++		p = list_first_entry_or_null(&fc->local, struct task_struct, flow.list);
++
++	/* A task of a higher class can show up while the lock is dropped. */
++	if (flow_nr_others(rq) > others)
++		return RETRY_TASK;
++
++	if (!p) {
++		fc->goes_idle = true;
++		flow_go_idle(fc);
++		update_idle_rq_clock_pelt(rq);
++	} else if (p != prev) {
++		put_prev_task(rq, prev);
++		flow_set_next(rq, p, true);
++	}
++	return p;
++}
++
++/* A task waits that the CPU of @rq, which is idle, could take. */
++static bool flow_work_waits(struct rq *rq)
++{
++	struct flow_queue *queues[] = { &flow_cpu(cpu_of(rq))->pinned, &flow_shared };
++	struct task_struct *p = NULL;
++	int i;
++
++	if (!flow_cpu_open(cpu_of(rq)))
++		return false;
++	for (i = 0; i < ARRAY_SIZE(queues) && !p; i++) {
++		if (!flow_queue_nr(queues[i]))
++			continue;
++		raw_spin_lock(&queues[i]->lock);
++		for (p = flow_queue_first(queues[i]); p; p = flow_queue_next(p))
++			if (flow_task_fits(p, cpu_of(rq)))
++				break;
++		raw_spin_unlock(&queues[i]->lock);
++	}
++	return p;
++}
++
++/* The CPU of @rq switched tasks, and its lock may be dropped again. */
++static void flow_switched(struct rq *rq)
++{
++	flow_run_deferred(rq);
++	if (is_idle_task(rq->curr) && flow_work_waits(rq))
++		resched_curr(rq);
++}
++
++/*
++ * A task of a higher class takes the CPU of @rq. A task in the local list that
++ * must run at once does not wait behind it. If a task of the fair class had the
++ * CPU, none of the list does, once until the class has it back, and the CPU no
++ * longer counts as running a task of its own.
++ */
++static void flow_lose_cpu(struct rq *rq)
++{
++	struct flow_cpu *fc = flow_cpu(cpu_of(rq));
++
++	if (!list_empty(&fc->local))
++		fc->hand_back = true;
++	if (rq->curr->sched_class != &fair_sched_class || fc->released)
++		return;
++	flow_clear_victim(fc);
++	atomic64_set(&fc->burst_clk, flow_now());
++	fc->released = true;
++	fc->release = true;
++}
++
++/*
++ * The CPU of @rq picked @next, and its previous task is still the current one.
++ * An idle CPU looks at the queues once more: a task that was queued after
++ * flow_dispatch() found them empty, but before the CPU was marked idle, would
++ * otherwise wait for another CPU to come by.
++ */
++void __flow_schedule_tail(struct rq *rq, struct task_struct *next)
++{
++	struct flow_cpu *fc = flow_cpu(cpu_of(rq));
++
++	if (flow_above_fair(next))
++		flow_lose_cpu(rq);
++	if (next == rq->idle)
++		smp_mb();	/* pairs with the one in flow_queue_task() */
++	if (flow_has_deferred(fc) || (next == rq->idle && flow_work_waits(rq)))
++		queue_balance_callback(rq, &fc->callback, flow_switched);
++}
++
++/* ---- Capacity ------------------------------------------------------------ */
++
++/*
++ * Sort the open CPUs into kinds by their capacity. Those within an eighth of
++ * the fastest one of a kind belong to it and count as fast as that one, as a few
++ * CPUs that are slightly faster than others are no reason to treat them apart.
++ */
++static void flow_sort_capacities(void)
++{
++	struct cpumask *cpus = flow_caps.cpus;
++	unsigned long max = 1;
++	u32 kind = SCHED_CAPACITY_SCALE;
++	bool middle = false;
++	int cpu, best, i;
++
++	for_each_possible_cpu(cpu) {
++		struct flow_cpu *fc = flow_cpu(cpu);
++
++		fc->raw_cap = arch_scale_cpu_capacity(NULL, cpu);
++		WRITE_ONCE(fc->cap, 0);
++		if (cpumask_test_cpu(cpu, &flow_caps.open))
++			max = max(max, fc->raw_cap);
++	}
++	for (;;) {
++		best = -1;
++		for_each_cpu(cpu, &flow_caps.open)
++			if (!flow_cpu(cpu)->cap &&
++			    (best < 0 || flow_cpu(cpu)->raw_cap > flow_cpu(best)->raw_cap))
++				best = cpu;
++		if (best < 0)
++			break;
++		kind = flow_kind_capacity(kind, flow_scale_capacity(flow_cpu(best)->raw_cap, max));
++		WRITE_ONCE(flow_cpu(best)->cap, kind);
++	}
++
++	for (i = 0; i < FLOW_NR_CAPS; i++)
++		cpumask_clear(&cpus[i]);
++	for_each_possible_cpu(cpu) {
++		struct flow_cpu *fc = flow_cpu(cpu);
++		bool top, low;
++
++		/* A CPU that is not open counts as one of the fastest. */
++		if (!fc->cap) {
++			WRITE_ONCE(fc->cap, SCHED_CAPACITY_SCALE);
++			continue;
++		}
++		top = fc->cap == SCHED_CAPACITY_SCALE;
++		low = fc->cap == kind;
++		cpumask_set_cpu(cpu, &cpus[top ? FLOW_CAP_TOP : FLOW_CAP_BELOW_TOP]);
++		cpumask_set_cpu(cpu, &cpus[low ? FLOW_CAP_LOW : FLOW_CAP_ABOVE_LOW]);
++		middle |= !top && !low;
++	}
++	flow_caps.middle = middle;
++	WRITE_ONCE(flow_caps.differ, kind != SCHED_CAPACITY_SCALE);
++}
++
++/*
++ * The capacity of a CPU is only known once its frequencies are, and the
++ * original looks at the CPUs again whenever one comes or goes.
++ */
++static void flow_check_capacities(void)
++{
++	bool changed = false;
++	int cpu;
++
++	for_each_possible_cpu(cpu) {
++		bool open = flow_cpu_open(cpu);
++
++		if (open != cpumask_test_cpu(cpu, &flow_caps.open)) {
++			if (open)
++				cpumask_set_cpu(cpu, &flow_caps.open);
++			else
++				cpumask_clear_cpu(cpu, &flow_caps.open);
++			changed = true;
++		}
++		changed |= flow_cpu(cpu)->raw_cap != arch_scale_cpu_capacity(NULL, cpu);
++	}
++	if (changed)
++		flow_sort_capacities();
++}
++
++/* Every CPU of the core of @cpu has been idle for a while at @now. */
++static bool flow_core_idles(int cpu, u64 now)
++{
++	int other;
++
++	for_each_cpu(other, flow_core_mask(cpu)) {
++		u64 idle = atomic64_read(&flow_cpu(other)->idle_clk);
++
++		if (!idle || !time_after64(now, idle + FLOW_PULL_IDLE_NS))
++			return false;
++	}
++	return true;
++}
++
++/* The task of @cpu is a hog that may move to one of the fastest CPUs. */
++static bool flow_pullable(int cpu, u64 now)
++{
++	struct flow_cpu *fc = flow_cpu(cpu);
++
++	return now - atomic64_read(&fc->burst_clk) >= FLOW_SLICE_BOOST_NS &&
++	       READ_ONCE(fc->lat_cri) < flow_urgent_score() &&
++	       flow_runs_movable(cpu, &flow_caps.cpus[FLOW_CAP_TOP]);
++}
++
++/*
++ * When a hog runs on a slower CPU while two whole cores of the fastest kind are
++ * idle, one of them for a while, interrupt it so that it moves up, see
++ * flow_keep(). One core is left for the tasks that wake up. At most one hog is
++ * moved per period, and none for a while after one gave up a fast core, so hogs
++ * do not move back and forth.
++ */
++static void flow_pull_hog(u64 now)
++{
++	u64 left = atomic64_read(&flow_caps.left_clk);
++	int cpu, idle_cores = 0, hog_cpu = -1;
++	bool long_idle = false;
++
++	for_each_cpu(cpu, &flow_caps.open) {
++		if (flow_capacity(cpu) != SCHED_CAPACITY_SCALE) {
++			if (hog_cpu < 0 && !cpumask_test_cpu(cpu, &flow_idle_cpus) &&
++			    flow_pullable(cpu, now))
++				hog_cpu = cpu;
++		} else if (cpu == cpumask_first(flow_core_mask(cpu)) &&
++			   cpumask_test_cpu(cpu, &flow_idle_cores)) {
++			idle_cores++;
++			long_idle |= flow_core_idles(cpu, now);
++		}
++	}
++	if (idle_cores < 2 || !long_idle || hog_cpu < 0 ||
++	    (left && !time_after64(now, left + FLOW_PULL_HOLD_NS)))
++		return;
++	WRITE_ONCE(flow_cpu(hog_cpu)->pull, true);
++	flow_kick_preempt(hog_cpu);
++	flow_count(FLOW_STAT_PREEMPT);
++}
++
++/* ---- Periods ------------------------------------------------------------- */
++
++/* No task runs, waits or started, and every CPU was told that it is idle. */
++static bool flow_all_quiet(void)
++{
++	int cpu;
++
++	if (flow_tasks_wait())
++		return false;
++	for_each_online_cpu(cpu) {
++		struct flow_cpu *fc = flow_cpu(cpu);
++
++		if (atomic_read(&fc->nr_started) || !atomic64_read(&fc->idle_clk) ||
++		    flow_perf(cpu) != flow_idle_perf(cpu))
++			return false;
++	}
++	return true;
++}
++
++/*
++ * Stop the period timer while it has nothing to do, as it would keep the CPUs
++ * from sleeping deeply. Returns whether it stays stopped.
++ */
++static bool flow_park_period(void)
++{
++	if (!flow_all_quiet())
++		return false;
++	/* Pairs with the barrier in flow_wake_period(). */
++	smp_store_mb(flow_period.parked, 1);
++	return flow_all_quiet() || !xchg(&flow_period.parked, 0);
++}
++
++/* Take note that @cpu is idle, even if it did not run anything yet. */
++static void flow_sample_idle(int cpu, u64 now)
++{
++	if (cpumask_test_cpu(cpu, &flow_idle_cpus))
++		atomic64_cmpxchg(&flow_cpu(cpu)->idle_clk, 0, now);
++}
++
++/*
++ * Fold what every CPU sampled since the last run into the scores that the
++ * policy reads, and move the virtual time on when nothing else does while tasks
++ * wait, see flow_unfreeze().
++ */
++static enum hrtimer_restart flow_period_fn(struct hrtimer *timer)
++{
++	u32 sum = 0, nr = 0, top = 0;
++	u64 now = flow_now();
++	int cpu;
++
++	if (!flow_enabled())
++		return HRTIMER_NORESTART;
++
++	flow_check_capacities();
++	for_each_online_cpu(cpu) {
++		struct flow_cpu *fc = flow_cpu(cpu);
++
++		sum += atomic_xchg(&fc->sum_lat_cri, 0);
++		nr += atomic_xchg(&fc->nr_started, 0);
++		top = max(top, xchg(&fc->max_lat_cri, 0));
++		flow_sample_idle(cpu, now);
++		flow_lower_perf(cpu, now);
++	}
++	if (flow_caps.differ)
++		flow_pull_hog(now);
++	if (nr) {
++		u32 avg = flow_average(flow_scores.avg, sum / nr);
++		u32 max = flow_average(flow_scores.max, top);
++
++		WRITE_ONCE(flow_scores.avg, avg);
++		WRITE_ONCE(flow_scores.max, max);
++		WRITE_ONCE(flow_scores.bar, flow_urgent_bar(avg, max));
++	}
++
++	flow_advance_vtime(flow_unfreeze(flow_vtime_now(), flow_period.vtime, flow_tasks_wait()));
++	flow_period.vtime = flow_vtime_now();
++
++	if (flow_park_period())
++		return HRTIMER_NORESTART;
++	hrtimer_forward_now(timer, ns_to_ktime(FLOW_PERIOD_NS));
++	return HRTIMER_RESTART;
++}
++
++static __init int flow_start_first_period(void)
++{
++	flow_start_period();
++	return 0;
++}
++core_initcall(flow_start_first_period);
++
++static __init void flow_init_timer(struct hrtimer *timer, enum hrtimer_mode mode,
++				   enum hrtimer_restart (*fn)(struct hrtimer *))
++{
++	hrtimer_init(timer, CLOCK_MONOTONIC, mode);
++	timer->function = fn;
++}
++
++static __init void flow_init_queue(struct flow_queue *q)
++{
++	raw_spin_lock_init(&q->lock);
++	q->tasks = RB_ROOT_CACHED;
++}
++
++static __init void flow_init(void)
++{
++	int cpu;
++
++	flow_init_queue(&flow_shared);
++	flow_init_timer(&flow_due.timer, HRTIMER_MODE_ABS, flow_due_fn);
++	flow_init_timer(&flow_check.timer, HRTIMER_MODE_ABS, flow_check_fn);
++	flow_init_timer(&flow_period.timer, HRTIMER_MODE_REL, flow_period_fn);
++	for_each_possible_cpu(cpu) {
++		struct flow_cpu *fc = flow_cpu(cpu);
++
++		fc->cpu = cpu;
++		fc->cap = SCHED_CAPACITY_SCALE;
++		fc->perf = SCHED_CAPACITY_SCALE;
++		fc->hog_target = -1;
++		flow_init_queue(&fc->pinned);
++		INIT_LIST_HEAD(&fc->local);
++		INIT_LIST_HEAD(&fc->deferred);
++		fc->kick_csd.func = flow_kick_fn;
++		fc->kick_csd.info = fc;
++		flow_init_timer(&fc->slice_timer, HRTIMER_MODE_ABS_PINNED, flow_slice_fn);
++	}
++}
++
++/* ---- Switching ----------------------------------------------------------- */
++
++static void attach_task_cfs_rq(struct task_struct *p);
++static void detach_task_cfs_rq(struct task_struct *p);
++
++bool sched_flow_on __read_mostly = true;
++
++/*
++ * The load of @p is not part of any cfs_rq now, and CFS attaches it like that of
++ * a new task when it gets it back.
++ */
++static void flow_forget_load(struct task_struct *p)
++{
++	p->se.avg.last_update_time = 0;
++}
++
++/* Collect the queued tasks of @rq from the trees of CFS. */
++static void flow_drain_cfs(struct rq *rq, struct list_head *tasks)
++{
++	struct task_struct *p, *next;
++
++#ifdef CONFIG_CFS_BANDWIDTH
++	struct task_group *tg;
++
++	/* Bandwidth control ends, and tasks of a throttled group are off the tree. */
++	list_for_each_entry(tg, &task_groups, list) {
++		struct cfs_rq *cfs_rq = tg->cfs_rq[cpu_of(rq)];
++
++		if (!cfs_rq_throttled(cfs_rq))
++			continue;
++		cfs_rq->runtime_remaining = 1;
++		unthrottle_cfs_rq(cfs_rq);
++	}
++#endif
++
++	list_for_each_entry_safe(p, next, &rq->cfs_tasks, se.group_node) {
++		p->sched_class->dequeue_task(rq, p, DEQUEUE_SAVE | DEQUEUE_NOCLOCK);
++		list_add_tail(&p->flow.list, tasks);
++	}
++	rq->misfit_task_load = 0;
++	WARN_ON_ONCE(rq->cfs.nr_running);
++}
++
++/* Collect the queued task @p from flow. */
++static void flow_drain_task(struct task_struct *p, struct list_head *tasks)
++{
++	struct rq *rq = task_rq(p);
++	struct rq_flags rf;
++
++	rq_lock(rq, &rf);
++	update_rq_clock(rq);
++	p->sched_class->dequeue_task(rq, p, DEQUEUE_SAVE | DEQUEUE_NOCLOCK);
++	list_add_tail(&p->flow.list, tasks);
++	rq_unlock(rq, &rf);
++}
++
++static void flow_drain_queue(struct flow_queue *q, struct list_head *tasks)
++{
++	struct task_struct *p;
++
++	while ((p = flow_queue_first(q)))
++		flow_drain_task(p, tasks);
++}
++
++static void flow_drain_cpu(struct flow_cpu *fc, struct list_head *tasks)
++{
++	struct task_struct *p, *next;
++
++	list_for_each_entry_safe(p, next, &fc->local, flow.list)
++		flow_drain_task(p, tasks);
++	flow_drain_queue(&fc->pinned, tasks);
++}
++
++/*
++ * Hand the load of @p over with the queues: to be forgotten, or to be tracked
++ * again. A task that does not exist yet or any more is not tracked either way.
++ */
++static void flow_switch_task(struct task_struct *p, bool on)
++{
++	long state = READ_ONCE(p->state);
++	struct rq_flags rf;
++	struct rq *rq;
++
++	if (state != TASK_NEW && state != TASK_DEAD && p->sched_class == &fair_sched_class) {
++		rq = task_rq(p);
++		rq_lock(rq, &rf);
++		update_rq_clock(rq);
++		if (on) {
++			detach_task_cfs_rq(p);
++			flow_forget_load(p);
++		} else {
++			attach_task_cfs_rq(p);
++		}
++		rq_unlock(rq, &rf);
++	}
++}
++
++/* Forget what is left of the last time flow was on, except for the counters. */
++static void flow_reset(void)
++{
++	int cpu;
++
++	cpumask_clear(&flow_idle_cpus);
++	cpumask_clear(&flow_idle_cores);
++	memset(&flow_scores, 0, sizeof(flow_scores));
++	atomic64_set(&flow_due.armed, 0);
++	flow_due.late = 0;
++	flow_check.armed = 0;
++	flow_period.vtime = 0;
++	flow_period.parked = 0;
++	atomic64_set(&flow_caps.left_clk, 0);
++	flow_check_capacities();
++	for_each_possible_cpu(cpu) {
++		struct flow_cpu *fc = flow_cpu(cpu);
++
++		flow_clear_victim(fc);
++		atomic64_set(&fc->take_clk, 0);
++		atomic64_set(&fc->burst_clk, flow_now());
++		atomic64_set(&fc->idle_clk, 0);
++		atomic64_set(&fc->slice_end, 0);
++		atomic64_set(&fc->grant_clk, 0);
++		atomic_set(&fc->sum_lat_cri, 0);
++		atomic_set(&fc->nr_started, 0);
++		fc->max_lat_cri = 0;
++		fc->hand_back = false;
++		fc->release = false;
++		fc->released = false;
++		fc->end_slice = false;
++		fc->pull = false;
++		fc->perf = SCHED_CAPACITY_SCALE;
++	}
++}
++
++/*
++ * Move every task of the class between the two sets of queues, which is nothing
++ * that the core needs to know, so it is left out. All CPUs are
++ * stopped with interrupts disabled, so none runs a task of the class, holds a
++ * runqueue lock, is moving a task or is half way through a wakeup. Queued tasks
++ * are found through the queues, as an exiting one can be off the task list
++ * already. The lists of tasks and groups cannot change either.
++ */
++static int flow_switch_fn(void *data)
++{
++	bool on = *(bool *)data;
++	struct task_struct *g, *p, *next;
++	struct rq_flags rf;
++	LIST_HEAD(tasks);
++	struct rq *rq;
++	int cpu;
++
++	for_each_possible_cpu(cpu) {
++		if (!on) {
++			flow_drain_cpu(flow_cpu(cpu), &tasks);
++			continue;
++		}
++		rq = cpu_rq(cpu);
++		rq_lock(rq, &rf);
++		update_rq_clock(rq);
++		flow_drain_cfs(rq, &tasks);
++		rq_unlock(rq, &rf);
++	}
++	if (!on)
++		flow_drain_queue(&flow_shared, &tasks);
++
++	list_for_each_entry(p, &tasks, flow.list)
++		flow_switch_task(p, on);
++	for_each_process_thread(g, p) {
++		if (task_on_rq_queued(p) && p->sched_class == &fair_sched_class)
++			continue;
++		flow_switch_task(p, on);
++		if (on)
++			flow_init_task(p);
++	}
++
++	if (on)
++		flow_reset();
++	WRITE_ONCE(sched_flow_on, on);
++
++	list_for_each_entry_safe(p, next, &tasks, flow.list) {
++		list_del_init(&p->flow.list);
++		if (on)
++			flow_init_task(p);
++		rq = task_rq(p);
++		rq_lock(rq, &rf);
++		update_rq_clock(rq);
++		p->sched_class->enqueue_task(rq, p, ENQUEUE_RESTORE | ENQUEUE_NOCLOCK);
++		rq_unlock(rq, &rf);
++	}
++	return 0;
++}
++
++#ifdef CONFIG_SYSCTL
++static DEFINE_MUTEX(flow_switch_mutex);
++
++static int flow_switch_handler(struct ctl_table *table, int write, void __user *buffer,
++			       size_t *lenp, loff_t *ppos)
++{
++	static int off = 0, on = 1;
++	struct ctl_table request = {
++		.maxlen	= sizeof(int),
++		.extra1	= &off,
++		.extra2	= &on,
++	};
++	bool switch_on;
++	int value, ret;
++
++	mutex_lock(&flow_switch_mutex);
++	value = flow_enabled();
++	request.data = &value;
++	ret = proc_dointvec_minmax(&request, write, buffer, lenp, ppos);
++	if (!ret && write && value != flow_enabled()) {
++		switch_on = value;
++		ret = stop_machine(flow_switch_fn, &switch_on, NULL);
++		if (!ret && switch_on)
++			flow_start_period();
++	}
++	mutex_unlock(&flow_switch_mutex);
++	return ret;
++}
++
++static struct ctl_table flow_sysctls[] = {
++	{
++		.procname	= "sched_flow",
++		.mode		= 0644,
++		.proc_handler	= flow_switch_handler,
++	},
++	{
++		.procname	= "sched_flow_stats",
++		.mode		= 0444,
++		.proc_handler	= flow_stats_show,
++	},
++	{ }
++};
++
++static int __init flow_sysctl_init(void)
++{
++	return register_sysctl("kernel", flow_sysctls) ? 0 : -ENOMEM;
++}
++late_initcall(flow_sysctl_init);
++#endif /* CONFIG_SYSCTL */
++
++#else /* !CONFIG_SCHED_FLOW */
++
++/* Never called, as flow_enabled() is false. */
++void flow_forget_load(struct task_struct *p);
++void flow_enqueue_task(struct rq *rq, struct task_struct *p, int flags);
++void flow_dequeue_task(struct rq *rq, struct task_struct *p, int flags);
++int flow_select_cpu(struct task_struct *p, int prev_cpu, int sd_flag, int wake_flags);
++struct task_struct *flow_pick_next(struct rq *rq, struct task_struct *prev, struct rq_flags *rf);
++void flow_put_prev(struct rq *rq, struct task_struct *p);
++void flow_set_next(struct rq *rq, struct task_struct *p, bool first);
++void flow_yield(struct rq *rq);
++void flow_task_tick(struct rq *rq, struct task_struct *curr);
++void flow_rq_offline(struct rq *rq);
++static inline void flow_init(void) { }
++
++#endif /* CONFIG_SCHED_FLOW */
++
++#endif /* _KERNEL_SCHED_FLOW_H */
+diff -urN a/kernel/sched/flow_stats.h b/kernel/sched/flow_stats.h
+--- a/kernel/sched/flow_stats.h
++++ b/kernel/sched/flow_stats.h
+@@ -0,0 +1,148 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * What flow has decided since boot, as a table in
++ * /proc/sys/kernel/sched_flow_stats and in /proc/PID/sched_flow.
++ *
++ * Android keeps apps away from the first file, but lets each process read its
++ * own directory, so /proc/self/sched_flow shows the table without root. It
++ * covers the whole system, and is the same for every process. The table there
++ * is renewed once a second at most, so that an app cannot time what others do.
++ *
++ * The counters only move while flow makes the decisions, so a table that
++ * changes between two reads shows that it does. Each CPU counts on its own,
++ * and a count starts over once it outgrows a long.
++ *
++ * Copyright (c) 2026 Galih Tama <galpt@v.recipes>
++ */
++#ifndef _KERNEL_SCHED_FLOW_STATS_H
++#define _KERNEL_SCHED_FLOW_STATS_H
++
++enum flow_stat {
++	FLOW_STAT_DIRECT,	/* sent to a CPU as it woke up, even if handed back */
++	FLOW_STAT_DISPATCHED,	/* taken from a queue by a CPU */
++	FLOW_STAT_KEEP,		/* kept running on a new slice */
++	FLOW_STAT_PREEMPTED,	/* stopped while still runnable */
++	FLOW_STAT_GAVE_WAY,	/* sched_yield() let a waiting task run */
++	FLOW_STAT_KICK_IDLE,	/* idle CPU woken up for a queued task */
++	FLOW_STAT_PREEMPT,	/* running task asked to give up its CPU */
++	FLOW_STAT_MISSED_URGENT, /* latency critical task ran after its due time */
++	FLOW_STAT_MISSED_OTHER,	/* other task ran after its due time */
++	FLOW_NR_STATS,
++};
++
++static DEFINE_PER_CPU(unsigned long [FLOW_NR_STATS], flow_stats);
++
++/* The scores of recent periods and the one it takes to be urgent. */
++static struct {
++	u32	avg;
++	u32	max;
++	u32	bar;
++} flow_scores;
++
++/* Count a decision. Runs with interrupts disabled. */
++static inline void flow_count(enum flow_stat stat)
++{
++	__this_cpu_inc(flow_stats[stat]);
++}
++
++#if defined(CONFIG_SYSCTL) || defined(CONFIG_PROC_FS)
++
++#define FLOW_TABLE_SIZE	2560
++#define FLOW_TABLE_RULE	"+------------------------+------------+\n"
++#define FLOW_TABLE_ROW	"| %-22s | %10lu |\n"
++#define FLOW_TABLE_HEAD	FLOW_TABLE_RULE "| %-22s | %10s |\n" FLOW_TABLE_RULE
++
++static const struct flow_stat_row {
++	const char	*name;
++	const char	*section;	/* set on the first row of a section */
++	enum flow_stat	stat;
++} flow_stat_rows[] = {
++	{ "Sent to a CPU",		"PLACEMENT",	FLOW_STAT_DIRECT },
++	{ "Taken from a queue",		NULL,		FLOW_STAT_DISPATCHED },
++	{ "Idle CPU woken up",		NULL,		FLOW_STAT_KICK_IDLE },
++	{ "Kept the CPU",		"SLICES",	FLOW_STAT_KEEP },
++	{ "Stopped while runnable",	NULL,		FLOW_STAT_PREEMPTED },
++	{ "Asked to give up a CPU",	NULL,		FLOW_STAT_PREEMPT },
++	{ "sched_yield() gave way",	NULL,		FLOW_STAT_GAVE_WAY },
++	{ "Latency critical tasks",	"STARTED LATE",	FLOW_STAT_MISSED_URGENT },
++	{ "Other tasks",		NULL,		FLOW_STAT_MISSED_OTHER },
++};
++
++static unsigned long flow_stat_total(enum flow_stat stat)
++{
++	unsigned long total = 0;
++	int cpu;
++
++	for_each_possible_cpu(cpu)
++		total += per_cpu(flow_stats[stat], cpu);
++	return total;
++}
++
++/* Write the table to @buf, which holds FLOW_TABLE_SIZE bytes. */
++static void flow_print_table(char *buf)
++{
++	size_t len;
++	int i;
++
++	len = scnprintf(buf, FLOW_TABLE_SIZE, "Flow scheduler (scx_flow 5.3.19): %s\n\n",
++			flow_enabled() ? "on" : "off");
++	for (i = 0; i < ARRAY_SIZE(flow_stat_rows); i++) {
++		const struct flow_stat_row *row = &flow_stat_rows[i];
++
++		if (row->section)
++			len += scnprintf(buf + len, FLOW_TABLE_SIZE - len, FLOW_TABLE_HEAD,
++					 row->section, "COUNT");
++		len += scnprintf(buf + len, FLOW_TABLE_SIZE - len, FLOW_TABLE_ROW, row->name,
++				 flow_stat_total(row->stat));
++	}
++	scnprintf(buf + len, FLOW_TABLE_SIZE - len, FLOW_TABLE_HEAD
++		  FLOW_TABLE_ROW FLOW_TABLE_ROW FLOW_TABLE_ROW FLOW_TABLE_RULE,
++		  "SCORES", "NOW",
++		  "Average", (unsigned long)READ_ONCE(flow_scores.avg),
++		  "Highest", (unsigned long)READ_ONCE(flow_scores.max),
++		  "Latency critical from", (unsigned long)READ_ONCE(flow_scores.bar));
++}
++
++#endif /* CONFIG_SYSCTL || CONFIG_PROC_FS */
++
++#ifdef CONFIG_SYSCTL
++static int flow_stats_show(struct ctl_table *table, int write, void __user *buffer,
++			   size_t *lenp, loff_t *ppos)
++{
++	struct ctl_table text = { .maxlen = FLOW_TABLE_SIZE };
++	char *buf;
++	int ret;
++
++	buf = kmalloc(FLOW_TABLE_SIZE, GFP_KERNEL);
++	if (!buf)
++		return -ENOMEM;
++
++	flow_print_table(buf);
++	text.data = buf;
++	ret = proc_dostring(&text, 0, buffer, lenp, ppos);
++	kfree(buf);
++	return ret;
++}
++#endif /* CONFIG_SYSCTL */
++
++#ifdef CONFIG_PROC_FS
++/* Provides /proc/PID/sched_flow. */
++int proc_pid_sched_flow(struct seq_file *m, struct pid_namespace *ns, struct pid *pid,
++			struct task_struct *task)
++{
++	static DEFINE_MUTEX(lock);
++	static char table[FLOW_TABLE_SIZE];
++	static unsigned long renew_at;
++
++	mutex_lock(&lock);
++	if (!table[0] || time_after_eq(jiffies, renew_at)) {
++		flow_print_table(table);
++		renew_at = jiffies + HZ;
++	}
++	seq_puts(m, table);
++	mutex_unlock(&lock);
++	return 0;
++}
++#endif /* CONFIG_PROC_FS */
++
++#endif /* _KERNEL_SCHED_FLOW_STATS_H */
+diff -urN a/kernel/sched/idle.c b/kernel/sched/idle.c
+--- a/kernel/sched/idle.c
++++ b/kernel/sched/idle.c
+@@ -396,6 +396,7 @@
+ {
+ 	put_prev_task(rq, prev);
+ 	update_idle_core(rq);
++	flow_note_idle(rq, true);
+ 	schedstat_inc(rq->sched_goidle);
+ 
+ 	return rq->idle;
+@@ -416,6 +417,7 @@
+ 
+ static void put_prev_task_idle(struct rq *rq, struct task_struct *prev)
+ {
++	flow_note_idle(rq, false);
+ }
+ 
+ /*
+diff -urN a/kernel/sched/sched.h b/kernel/sched/sched.h
+--- a/kernel/sched/sched.h
++++ b/kernel/sched/sched.h
+@@ -1825,6 +1825,41 @@
+ 	curr->sched_class->set_curr_task(rq);
+ }
+ 
++extern void flow_update_curr(struct rq *rq);
++extern unsigned long flow_perf(int cpu);
++
++#ifdef CONFIG_SCHED_FLOW
++extern bool sched_flow_on;
++
++/* The fair class decides by latency criticality, see flow.h. */
++static __always_inline bool flow_enabled(void)
++{
++	return READ_ONCE(sched_flow_on);
++}
++
++extern void flow_init_task(struct task_struct *p);
++extern void __flow_note_idle(struct rq *rq, bool idle);
++extern void __flow_schedule_tail(struct rq *rq, struct task_struct *next);
++#else
++static __always_inline bool flow_enabled(void) { return false; }
++static inline void flow_init_task(struct task_struct *p) { }
++static inline void __flow_note_idle(struct rq *rq, bool idle) { }
++static inline void __flow_schedule_tail(struct rq *rq, struct task_struct *next) { }
++#endif
++
++static inline void flow_note_idle(struct rq *rq, bool idle)
++{
++	if (flow_enabled())
++		__flow_note_idle(rq, idle);
++}
++
++/* @rq picked @next and is about to switch to it. */
++static inline void flow_schedule_tail(struct rq *rq, struct task_struct *next)
++{
++	if (flow_enabled())
++		__flow_schedule_tail(rq, next);
++}
++
+ #ifdef CONFIG_SMP
+ #define sched_class_highest (&stop_sched_class)
+ #else

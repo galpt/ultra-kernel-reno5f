@@ -1,0 +1,845 @@
+Subject: gpu: rgx: share the chip fairly
+
+Measure how long the jobs of each context run on the graphics chip, and lower
+the priority of those that had more than their share. The accounting follows
+the fair policy of the DRM scheduler, drivers/gpu/drm/scheduler/sched_rq.c in
+Linux 7.4.
+
+Changed by Galih Tama in December 2026.
+
+--- a/drivers/gpu/mediatek/gpu_rgx/m1.13ED5776728/Makefile
++++ b/drivers/gpu/mediatek/gpu_rgx/m1.13ED5776728/Makefile
+@@ -88,6 +88,7 @@
+ 	services/server/devices/rgxshader.o \
+ 	services/server/devices/rgxfwtrace_strings.o \
+ 	services/server/devices/rogue/rgxutils.o \
++	services/server/devices/rogue/rgxfairsched.o \
+ 	services/server/devices/rogue/rgxhwperf.o \
+ 	services/server/devices/rogue/rgxfwimageutils.o \
+ 	services/server/devices/rogue/rgxfwutils.o \
+--- a/drivers/gpu/mediatek/gpu_rgx/m1.13ED5776728/services/server/devices/rogue/rgxccb.c
++++ b/drivers/gpu/mediatek/gpu_rgx/m1.13ED5776728/services/server/devices/rogue/rgxccb.c
+@@ -1500,6 +1500,11 @@
+ 	return psClientCCB->ui32HostWriteOffset;
+ }
+ 
++IMG_BOOL RGXIsIdleCCB(const RGX_CLIENT_CCB *psClientCCB)
++{
++	return psClientCCB->psClientCCBCtrl->ui32ReadOffset == psClientCCB->ui32HostWriteOffset;
++}
++
+ IMG_UINT32 RGXGetWrapMaskCCB(RGX_CLIENT_CCB *psClientCCB)
+ {
+ 	return psClientCCB->ui32Size-1;
+--- a/drivers/gpu/mediatek/gpu_rgx/m1.13ED5776728/services/server/devices/rogue/rgxccb.h
++++ b/drivers/gpu/mediatek/gpu_rgx/m1.13ED5776728/services/server/devices/rogue/rgxccb.h
+@@ -256,6 +256,9 @@
+ IMG_UINT32 RGXGetHostWriteOffsetCCB(RGX_CLIENT_CCB *psClientCCB);
+ IMG_UINT32 RGXGetWrapMaskCCB(RGX_CLIENT_CCB *psClientCCB);
+ 
++/* Tells whether the firmware has finished everything that was submitted */
++IMG_BOOL RGXIsIdleCCB(const RGX_CLIENT_CCB *psClientCCB);
++
+ PVRSRV_ERROR RGXSetCCBFlags(RGX_CLIENT_CCB *psClientCCB,
+ 							IMG_UINT32		ui32Flags);
+ 
+--- a/drivers/gpu/mediatek/gpu_rgx/m1.13ED5776728/services/server/devices/rogue/rgxcompute.c
++++ b/drivers/gpu/mediatek/gpu_rgx/m1.13ED5776728/services/server/devices/rogue/rgxcompute.c
+@@ -58,6 +58,7 @@
+ #include "rgxhwperf.h"
+ #include "ospvr_gputrace.h"
+ #include "htbuffer.h"
++#include "rgxfairsched.h"
+ 
+ #include "sync_server.h"
+ #include "sync_internal.h"
+@@ -91,6 +92,8 @@
+ 	DEVMEM_MEMDESC				*psFWFrameworkMemDesc;
+ 	DEVMEM_MEMDESC				*psFWComputeContextStateMemDesc;
+ 	DLLIST_NODE					sListNode;
++	struct rgx_fair_sched_entity		sFairSched;
++	IMG_UINT32					ui32Priority;
+ 	SYNC_ADDR_LIST				sSyncAddrListFence;
+ 	SYNC_ADDR_LIST				sSyncAddrListUpdate;
+ 	POS_LOCK					hLock;
+@@ -257,6 +260,10 @@
+ 		OSWRLockReleaseWrite(psDevInfo->hComputeCtxListLock);
+ 	}
+ 
++	psComputeContext->ui32Priority = ui32Priority;
++	rgx_fair_sched_add(&psComputeContext->sFairSched, ui32Priority,
++					   NULL, NULL, psComputeContext->psServerCommonContext);
++
+ 	*ppsComputeContext = psComputeContext;
+ 	return PVRSRV_OK;
+ 
+@@ -333,6 +340,8 @@
+ 
+ 	/* ... it has so we can free its resources */
+ 
++	rgx_fair_sched_remove(&psComputeContext->sFairSched);
++
+ 	OSWRLockAcquireWrite(psDevInfo->hComputeCtxListLock);
+ 	dllist_remove_node(&(psComputeContext->sListNode));
+ 	OSWRLockReleaseWrite(psDevInfo->hComputeCtxListLock);
+@@ -353,6 +362,32 @@
+ }
+ 
+ 
++/* The caller holds the lock of the compute context. */
++static PVRSRV_ERROR _SetComputeContextPriority(RGX_SERVER_COMPUTE_CONTEXT *psComputeContext,
++											   IMG_UINT32 ui32Priority)
++{
++	PVRSRV_ERROR eError;
++
++	if (psComputeContext->ui32Priority == ui32Priority)
++	{
++		return PVRSRV_OK;
++	}
++
++	eError = ContextSetPriority(psComputeContext->psServerCommonContext,
++								NULL,
++								psComputeContext->psDeviceNode->pvDevice,
++								ui32Priority,
++								RGXFWIF_DM_CDM);
++	if (eError != PVRSRV_OK)
++	{
++		PVR_DPF((PVR_DBG_ERROR, "%s: Failed to set the priority of the compute context (%s)", __func__, PVRSRVGetErrorString(eError)));
++		return eError;
++	}
++	psComputeContext->ui32Priority = ui32Priority;
++
++	return PVRSRV_OK;
++}
++
+ PVRSRV_ERROR PVRSRVRGXKickCDMKM(RGX_SERVER_COMPUTE_CONTEXT	*psComputeContext,
+ 								IMG_UINT32					ui32ClientCacheOpSeqNum,
+ 								IMG_UINT32					ui32ClientUpdateCount,
+@@ -428,6 +463,10 @@
+ 
+ 	OSLockAcquire(psComputeContext->hLock);
+ 
++	/* The job runs at the old priority if the new one cannot be set */
++	(void) _SetComputeContextPriority(psComputeContext,
++									  rgx_fair_sched_submit(&psComputeContext->sFairSched));
++
+ 	eError = SyncAddrListPopulate(&psComputeContext->sSyncAddrListFence,
+ 									0,
+ 									NULL,
+@@ -1016,19 +1055,14 @@
+ {
+ 	PVRSRV_ERROR eError;
+ 
++	PVR_UNREFERENCED_PARAMETER(psConnection);
+ 	PVR_UNREFERENCED_PARAMETER(psDeviceNode);
+ 
+ 	OSLockAcquire(psComputeContext->hLock);
+ 
+-	eError = ContextSetPriority(psComputeContext->psServerCommonContext,
+-								psConnection,
+-								psComputeContext->psDeviceNode->pvDevice,
+-								ui32Priority,
+-								RGXFWIF_DM_CDM);
+-	if (eError != PVRSRV_OK)
+-	{
+-		PVR_DPF((PVR_DBG_ERROR, "%s: Failed to set the priority of the compute context (%s)", __func__, PVRSRVGetErrorString(eError)));
+-	}
++	eError = _SetComputeContextPriority(psComputeContext,
++										rgx_fair_sched_set_priority(&psComputeContext->sFairSched,
++																	ui32Priority));
+ 
+ 	OSLockRelease(psComputeContext->hLock);
+ 	return eError;
+--- a/drivers/gpu/mediatek/gpu_rgx/m1.13ED5776728/services/server/devices/rogue/rgxfairsched.c
++++ b/drivers/gpu/mediatek/gpu_rgx/m1.13ED5776728/services/server/devices/rogue/rgxfairsched.c
+@@ -0,0 +1,349 @@
++// SPDX-License-Identifier: MIT OR GPL-2.0
++/*
++ * Fair scheduling of the contexts that share the graphics chip.
++ *
++ * The firmware picks the next job itself. Between contexts of the same priority
++ * it takes turns by job, so a context with long jobs gets more of the chip than
++ * one with short jobs. This file measures how long the jobs of each context run
++ * and keeps a virtual runtime per context, as the fair policy of the Linux DRM
++ * scheduler does (drivers/gpu/drm/scheduler/sched_rq.c). Where that scheduler
++ * runs the context with the least virtual runtime next, this one lowers the
++ * priority of the contexts that had more than the average, and the firmware
++ * runs the others first.
++ *
++ * Only contexts of medium priority take part. The firmware already runs high
++ * priority before and low priority after all of them.
++ *
++ * Copyright 2015 Advanced Micro Devices, Inc.
++ * Copyright (c) 2025 Valve Corporation
++ * Copyright (c) 2026 Galih Tama
++ */
++#include <linux/ktime.h>
++#include <linux/spinlock.h>
++
++#include "rgxccb.h"
++#include "rgxfairsched.h"
++
++/* Priorities of the firmware */
++#define PRIORITY_LOW	0U
++#define PRIORITY_MEDIUM	1U
++
++static DEFINE_SPINLOCK(lock);
++static LIST_HEAD(entities);
++
++/* What each engine is working on, protected by the lock */
++static struct {
++	struct rgx_fair_sched_entity *entity;
++	u64 start;
++} running[RGX_FAIR_SCHED_ENGINES];
++
++static struct ewma_rgx_fair_sched_avgtime avg_job_us;
++static u32 last_ordinal = U32_MAX;
++
++static bool entity_is_busy(const struct rgx_fair_sched_entity *entity)
++{
++	int i;
++
++	for (i = 0; i < RGX_FAIR_SCHED_ENGINES; i++)
++		if (entity->contexts[i] &&
++		    !RGXIsIdleCCB(FWCommonContextGetClientCCB(entity->contexts[i])))
++			return true;
++
++	return false;
++}
++
++/* The queued entity with the least virtual runtime, leaving out one of them */
++static struct rgx_fair_sched_entity *
++first_entity(const struct rgx_fair_sched_entity *except)
++{
++	struct rgx_fair_sched_entity *entity, *first = NULL;
++
++	list_for_each_entry(entity, &entities, list)
++		if (entity->queued && entity != except &&
++		    (!first || entity->vruntime < first->vruntime))
++			first = entity;
++
++	return first;
++}
++
++/* Keep how far the entity is ahead while it has no jobs. */
++static void save_vruntime(struct rgx_fair_sched_entity *entity)
++{
++	const struct rgx_fair_sched_entity *first;
++
++	entity->queued = false;
++	first = first_entity(entity);
++	if (first && first->vruntime && entity->vruntime > first->vruntime)
++		entity->vruntime -= first->vruntime;
++	else
++		entity->vruntime = 0;
++}
++
++static void restore_vruntime(struct rgx_fair_sched_entity *entity)
++{
++	const struct rgx_fair_sched_entity *first = first_entity(entity);
++
++	/* Favour the entity with shorter jobs, which is the interactive one. */
++	if (!entity->vruntime && first)
++		entity->vruntime =
++			ewma_rgx_fair_sched_avgtime_read(&entity->avg_job_us) <=
++			ewma_rgx_fair_sched_avgtime_read(&avg_job_us) ? -1 : 1;
++	if (first)
++		entity->vruntime += first->vruntime;
++	entity->queued = true;
++}
++
++/*
++ * Tells whether the entity has had no more than its share, which is where the
++ * virtual runtimes of the queued entities have their average.
++ */
++static bool entity_is_eligible(const struct rgx_fair_sched_entity *entity)
++{
++	const struct rgx_fair_sched_entity *other;
++	s64 lag = 0;
++
++	list_for_each_entry(other, &entities, list)
++		if (other->queued)
++			lag += other->vruntime - entity->vruntime;
++
++	return lag >= 0;
++}
++
++static void update_vruntime(struct rgx_fair_sched_entity *entity)
++{
++	entity->vruntime += entity->runtime - entity->prev_runtime;
++	entity->prev_runtime = entity->runtime;
++}
++
++/* Jobs finish without a call to this file, so look for empty queues here. */
++static void remove_idle_entities(void)
++{
++	struct rgx_fair_sched_entity *entity;
++
++	list_for_each_entry(entity, &entities, list)
++		if (entity->queued && !entity_is_busy(entity))
++			save_vruntime(entity);
++}
++
++void rgx_fair_sched_add(struct rgx_fair_sched_entity *entity, u32 priority,
++			RGX_SERVER_COMMON_CONTEXT *geom,
++			RGX_SERVER_COMMON_CONTEXT *frag,
++			RGX_SERVER_COMMON_CONTEXT *compute)
++{
++	memset(entity, 0, sizeof(*entity));
++	entity->contexts[RGX_FAIR_SCHED_GEOM] = geom;
++	entity->contexts[RGX_FAIR_SCHED_3D] = frag;
++	entity->contexts[RGX_FAIR_SCHED_CDM] = compute;
++	entity->requested = priority;
++	entity->priority = priority;
++	ewma_rgx_fair_sched_avgtime_init(&entity->avg_job_us);
++
++	spin_lock(&lock);
++	list_add_tail(&entity->list, &entities);
++	spin_unlock(&lock);
++}
++
++void rgx_fair_sched_remove(struct rgx_fair_sched_entity *entity)
++{
++	int i;
++
++	spin_lock(&lock);
++	list_del_init(&entity->list);
++	for (i = 0; i < RGX_FAIR_SCHED_ENGINES; i++)
++		if (running[i].entity == entity)
++			running[i].entity = NULL;
++	spin_unlock(&lock);
++}
++
++u32 rgx_fair_sched_set_priority(struct rgx_fair_sched_entity *entity,
++				u32 priority)
++{
++	spin_lock(&lock);
++	if (entity->requested != priority) {
++		entity->requested = priority;
++		entity->priority = priority;
++		entity->queued = false;
++		entity->vruntime = 0;
++	}
++	priority = entity->priority;
++	spin_unlock(&lock);
++
++	return priority;
++}
++
++u32 rgx_fair_sched_submit(struct rgx_fair_sched_entity *entity)
++{
++	u32 priority;
++
++	spin_lock(&lock);
++	if (entity->requested == PRIORITY_MEDIUM) {
++		remove_idle_entities();
++		if (entity->queued)
++			update_vruntime(entity);
++		else
++			restore_vruntime(entity);
++
++		/*
++		 * The priority makes no difference to an entity that is alone,
++		 * so it keeps the one it has. That way it is not in front again
++		 * whenever an entity that draws now and then has a pause.
++		 */
++		if (first_entity(entity))
++			entity->priority = entity_is_eligible(entity) ?
++					   PRIORITY_MEDIUM : PRIORITY_LOW;
++	}
++	priority = entity->priority;
++	spin_unlock(&lock);
++
++	return priority;
++}
++
++static struct rgx_fair_sched_entity *
++find_entity(enum rgx_fair_sched_engine engine, u32 address)
++{
++	struct rgx_fair_sched_entity *entity;
++
++	list_for_each_entry(entity, &entities, list)
++		if (entity->contexts[engine] &&
++		    FWCommonContextGetFWAddress(entity->contexts[engine]).ui32Addr ==
++		    address)
++			return entity;
++
++	return NULL;
++}
++
++/* The engine stopped working on a job, which may be interrupted or finished. */
++static void stop_running(enum rgx_fair_sched_engine engine, u64 now)
++{
++	struct rgx_fair_sched_entity *entity = running[engine].entity;
++
++	if (entity && now > running[engine].start) {
++		entity->runtime += now - running[engine].start;
++		entity->job[engine].duration += now - running[engine].start;
++	}
++	running[engine].entity = NULL;
++}
++
++static void start_running(enum rgx_fair_sched_engine engine, u32 address,
++			  u32 job, u64 now)
++{
++	struct rgx_fair_sched_entity *entity = find_entity(engine, address);
++
++	stop_running(engine, now);
++	if (!entity)
++		return;
++
++	if (entity->job[engine].ref != job) {
++		u64 us = entity->job[engine].duration / NSEC_PER_USEC;
++
++		if (us) {
++			ewma_rgx_fair_sched_avgtime_add(&entity->avg_job_us, us);
++			ewma_rgx_fair_sched_avgtime_add(&avg_job_us, us);
++		}
++		entity->job[engine].ref = job;
++		entity->job[engine].duration = 0;
++	}
++	running[engine].entity = entity;
++	running[engine].start = now;
++}
++
++static u64 event_time(PVRSRV_RGXDEV_INFO *dev_info,
++		      const RGX_HWPERF_V2_PACKET_HDR *packet,
++		      const RGX_HWPERF_HW_DATA *data)
++{
++	const RGXFWIF_TIME_CORR *corr = &dev_info->psRGXFWIfGpuUtilFWCb->sTimeCorr[
++		RGXFWIF_TIME_CORR_CURR_INDEX(data->ui32TimeCorrIndex)];
++
++	return corr->ui64OSTimeStamp +
++	       RGXFWIF_GET_DELTA_OSTIME_NS(packet->ui64Timestamp - corr->ui64CRTimeStamp,
++					   corr->ui64CRDeltaToOSDeltaKNs);
++}
++
++static void account_packet(PVRSRV_RGXDEV_INFO *dev_info,
++			   const RGX_HWPERF_V2_PACKET_HDR *packet)
++{
++	const RGX_HWPERF_HW_DATA *data =
++		(const void *)RGX_HWPERF_GET_PACKET_DATA_BYTES(packet);
++	enum rgx_fair_sched_engine engine;
++	bool start = false;
++
++	switch (RGX_HWPERF_GET_TYPE(packet)) {
++	case RGX_HWPERF_HW_TAKICK:
++	case RGX_HWPERF_HW_PMOOM_TARESUME:
++		start = true;
++		/* fall through */
++	case RGX_HWPERF_HW_TAFINISHED:
++	case RGX_HWPERF_HW_PMOOM_TAPAUSE:
++		engine = RGX_FAIR_SCHED_GEOM;
++		break;
++	case RGX_HWPERF_HW_3DKICK:
++	case RGX_HWPERF_HW_3DTQKICK:
++	case RGX_HWPERF_HW_3DSPMKICK:
++		start = true;
++		/* fall through */
++	case RGX_HWPERF_HW_3DFINISHED:
++	case RGX_HWPERF_HW_3DTQFINISHED:
++	case RGX_HWPERF_HW_3DSPMFINISHED:
++		engine = RGX_FAIR_SCHED_3D;
++		break;
++	case RGX_HWPERF_HW_CDMKICK:
++		start = true;
++		/* fall through */
++	case RGX_HWPERF_HW_CDMFINISHED:
++		engine = RGX_FAIR_SCHED_CDM;
++		break;
++	default:
++		return;
++	}
++
++	if (RGX_HWPERF_GET_DATA_SIZE(packet) <
++	    offsetof(RGX_HWPERF_HW_DATA, aui32CountBlksStream))
++		return;
++
++	if (start)
++		start_running(engine, data->ui32DMContext, data->ui32IntJobRef,
++			      event_time(dev_info, packet, data));
++	else
++		stop_running(engine, event_time(dev_info, packet, data));
++}
++
++/*
++ * Events that did not fit into the buffer of a profiler are handed in again.
++ * Numbers that go back by more than that are from a firmware that restarted.
++ */
++static bool is_new_packet(const RGX_HWPERF_V2_PACKET_HDR *packet)
++{
++	const u32 behind = last_ordinal - packet->ui32Ordinal;
++	int i;
++
++	if (behind < SZ_64K)
++		return false;
++
++	/* After lost events it is unknown what the engines are doing. */
++	if (packet->ui32Ordinal != last_ordinal + 1)
++		for (i = 0; i < RGX_FAIR_SCHED_ENGINES; i++)
++			running[i].entity = NULL;
++	last_ordinal = packet->ui32Ordinal;
++
++	return true;
++}
++
++void rgx_fair_sched_account(PVRSRV_RGXDEV_INFO *dev_info, const void *buffer,
++			    u32 size)
++{
++	u32 offset = 0;
++
++	spin_lock(&lock);
++	while (offset + sizeof(RGX_HWPERF_V2_PACKET_HDR) <= size) {
++		const RGX_HWPERF_V2_PACKET_HDR *packet = buffer + offset;
++		const u32 length = RGX_HWPERF_GET_SIZE(packet);
++
++		if (!HWPERF_PACKET_ISVALID(packet->ui32Sig) ||
++		    length < sizeof(*packet) || length > size - offset)
++			break;
++		if (is_new_packet(packet))
++			account_packet(dev_info, packet);
++		offset += length;
++	}
++	spin_unlock(&lock);
++}
+--- a/drivers/gpu/mediatek/gpu_rgx/m1.13ED5776728/services/server/devices/rogue/rgxfairsched.h
++++ b/drivers/gpu/mediatek/gpu_rgx/m1.13ED5776728/services/server/devices/rogue/rgxfairsched.h
+@@ -0,0 +1,74 @@
++/* SPDX-License-Identifier: MIT OR GPL-2.0 *
++ * Copyright (c) 2026 Galih Tama
++ */
++/*
++ * Fair scheduling of the contexts that share the graphics chip, after the fair
++ * policy of the Linux DRM scheduler (drivers/gpu/drm/scheduler/sched_rq.c).
++ */
++#ifndef RGXFAIRSCHED_H
++#define RGXFAIRSCHED_H
++
++#include <linux/average.h>
++#include <linux/list.h>
++#include <linux/types.h>
++
++#include "img_types.h"
++#include "rgxdevice.h"
++#include "rgxfwutils.h"
++#include "rgx_hwperf.h"
++
++/* Events of the firmware that tell when a job starts and stops running */
++#define RGX_FAIR_SCHED_EVENTS	RGX_HWPERF_EVENT_MASK_HW_KICKFINISH
++
++/* The parts of the chip that work on one job each at the same time */
++enum rgx_fair_sched_engine {
++	RGX_FAIR_SCHED_GEOM,
++	RGX_FAIR_SCHED_3D,
++	RGX_FAIR_SCHED_CDM,
++	RGX_FAIR_SCHED_ENGINES
++};
++
++DECLARE_EWMA(rgx_fair_sched_avgtime, 6, 4)
++
++/*
++ * One render or compute context. The fields belong to rgxfairsched.c and are
++ * protected by its lock.
++ */
++struct rgx_fair_sched_entity {
++	struct list_head list;
++	RGX_SERVER_COMMON_CONTEXT *contexts[RGX_FAIR_SCHED_ENGINES];
++	u32 requested;		/* priority that the program asked for */
++	u32 priority;		/* priority that the scheduler chose */
++	bool queued;
++	s64 vruntime;
++	u64 runtime;
++	u64 prev_runtime;
++	struct {
++		u32 ref;
++		u64 duration;
++	} job[RGX_FAIR_SCHED_ENGINES];
++	struct ewma_rgx_fair_sched_avgtime avg_job_us;
++};
++
++/*
++ * Contexts that an entity does not have are NULL. An entity has to be removed
++ * before its contexts are freed; removing it again does nothing.
++ */
++void rgx_fair_sched_add(struct rgx_fair_sched_entity *entity, u32 priority,
++			RGX_SERVER_COMMON_CONTEXT *geom,
++			RGX_SERVER_COMMON_CONTEXT *frag,
++			RGX_SERVER_COMMON_CONTEXT *compute);
++void rgx_fair_sched_remove(struct rgx_fair_sched_entity *entity);
++
++/* The program asked for another priority; returns the one to use for now. */
++u32 rgx_fair_sched_set_priority(struct rgx_fair_sched_entity *entity,
++				u32 priority);
++
++/* The entity is about to submit a job; returns the priority to run it at. */
++u32 rgx_fair_sched_submit(struct rgx_fair_sched_entity *entity);
++
++/* Account the events in a buffer that the firmware wrote. */
++void rgx_fair_sched_account(PVRSRV_RGXDEV_INFO *dev_info, const void *buffer,
++			    u32 size);
++
++#endif /* RGXFAIRSCHED_H */
+--- a/drivers/gpu/mediatek/gpu_rgx/m1.13ED5776728/services/server/devices/rogue/rgxfwutils.c
++++ b/drivers/gpu/mediatek/gpu_rgx/m1.13ED5776728/services/server/devices/rogue/rgxfwutils.c
+@@ -73,6 +73,7 @@
+ #include "pvrsrv.h"
+ #include "rgxdebug.h"
+ #include "rgxhwperf.h"
++#include "rgxfairsched.h"
+ #include "rgxccb.h"
+ #include "rgxcompute.h"
+ #include "rgxtransfer.h"
+@@ -2419,19 +2420,10 @@
+ 		 * pvr/apphint/EnableFTraceGPU was enabled. */
+ 		psFwSysInitScratch->ui64HWPerfFilter = psDevInfo->ui64HWPerfFilter;
+ 	}
++	psFwSysInitScratch->ui64HWPerfFilter |= RGX_FAIR_SCHED_EVENTS;
+ 
+-#if !defined(PDUMP)
+-	/* Allocate if HWPerf filter has already been set. This is possible either
+-	 * by setting a proper AppHint or enabling GPU ftrace events. */
+-	if (psDevInfo->ui64HWPerfFilter != 0)
+-#endif
+-	{
+-		/* When PDUMP is enabled, ALWAYS allocate on-demand HWPerf resources
+-		 * (irrespective of HWPerf enabled or not), given that HWPerf can be
+-		 * enabled during PDump playback via RTCONF at any point of time. */
+-		eError = RGXHWPerfInitOnDemandResources(psDevInfo);
+-		PVR_LOG_GOTO_IF_ERROR(eError, "RGXHWPerfInitOnDemandResources", fail);
+-	}
++	eError = RGXHWPerfInitOnDemandResources(psDevInfo);
++	PVR_LOG_GOTO_IF_ERROR(eError, "RGXHWPerfInitOnDemandResources", fail);
+ 
+ #if defined(MTK_GPU_BM_SUPPORT)
+ 	MTKJobStatusResources(psDevInfo);
+--- a/drivers/gpu/mediatek/gpu_rgx/m1.13ED5776728/services/server/devices/rogue/rgxhwperf.c
++++ b/drivers/gpu/mediatek/gpu_rgx/m1.13ED5776728/services/server/devices/rogue/rgxhwperf.c
+@@ -59,6 +59,7 @@
+ #include "tlstream.h"
+ 
+ #include "rgxhwperf.h"
++#include "rgxfairsched.h"
+ #include "rgxapi_km.h"
+ #include "rgxfwutils.h"
+ #include "rgxtimecorr.h"
+@@ -143,6 +144,15 @@
+ 
+ 	PVR_DPF_ENTERED;
+ 
++	rgx_fair_sched_account(psDeviceInfo, pbFwBuffer, ui32BytesExp);
++
++	/* Drop the events if nobody but the scheduler takes them */
++	if (psDeviceInfo->ui64HWPerfFilter == RGX_HWPERF_EVENT_MASK_NONE ||
++	    psDeviceInfo->bSuspendHWPerfL2DataCopy)
++	{
++		PVR_DPF_RETURN_VAL(ui32BytesExp);
++	}
++
+ #ifdef HWPERF_MISR_FUNC_DEBUG
+ 	PVR_DPF((PVR_DBG_VERBOSE, "EVENTS to copy from 0x%p length:%05d",
+ 			pbFwBuffer, ui32BytesExp));
+@@ -302,15 +312,6 @@
+ 	/* Caller should check this member is valid before calling */
+ 	PVR_ASSERT(psDevInfo->hHWPerfStream);
+ 
+-	if (psDevInfo->bSuspendHWPerfL2DataCopy)
+-	{
+-		PVR_DPF((PVR_DBG_MESSAGE, "%s : Copying data to host buffer for FW events is "
+-					  "suspended. Restart driver if HWPerf FW events are "
+-					  "needed", __func__));
+-
+-		PVR_DPF_RETURN_VAL(ui32BytesCopiedSum);
+-	}
+-
+ 	/* Get a copy of the current
+ 	 *   read (first packet to read)
+ 	 *   write (empty location for the next write to be inserted)
+@@ -842,6 +843,7 @@
+ 	PVRSRV_RGXDEV_INFO* psDevice = psDeviceNode->pvDevice;
+ 	RGXFWIF_KCCB_CMD sKccbCmd;
+ 	IMG_UINT32 ui32kCCBCommandSlot;
++	IMG_UINT64 ui64Filter;
+ 
+ 	/* If this method is being used whether to enable or disable
+ 	 * then the hwperf buffers (host and FW) are likely to be needed
+@@ -883,10 +885,12 @@
+ 	if (!bToggle && psDevice->ui64HWPerfFilter == ui64Mask)
+ 		goto return_;
+ 
++	ui64Filter = bToggle ? psDevice->ui64HWPerfFilter ^ ui64Mask : ui64Mask;
++
+ 	/* Prepare command parameters ... */
+ 	sKccbCmd.eCmdType = RGXFWIF_KCCB_CMD_HWPERF_UPDATE_CONFIG;
+-	sKccbCmd.uCmdData.sHWPerfCtrl.eOpCode = bToggle ? RGXFWIF_HWPERF_CTRL_TOGGLE : RGXFWIF_HWPERF_CTRL_SET;
+-	sKccbCmd.uCmdData.sHWPerfCtrl.ui64Mask = ui64Mask;
++	sKccbCmd.uCmdData.sHWPerfCtrl.eOpCode = RGXFWIF_HWPERF_CTRL_SET;
++	sKccbCmd.uCmdData.sHWPerfCtrl.ui64Mask = ui64Filter | RGX_FAIR_SCHED_EVENTS;
+ 
+ 	/* Ask the FW to carry out the HWPerf configuration command */
+ 	eError = RGXScheduleCommandAndGetKCCBSlot(psDevice,
+@@ -902,8 +906,7 @@
+ 		goto return_;
+ 	}
+ 
+-	psDevice->ui64HWPerfFilter = bToggle ?
+-			psDevice->ui64HWPerfFilter ^ ui64Mask : ui64Mask;
++	psDevice->ui64HWPerfFilter = ui64Filter;
+ 
+ 	/* Wait for FW to complete */
+ 	eError = RGXWaitForKCCBSlotUpdate(psDevice, ui32kCCBCommandSlot, PDUMP_FLAGS_CONTINUOUS);
+--- a/drivers/gpu/mediatek/gpu_rgx/m1.13ED5776728/services/server/devices/rogue/rgxta3d.c
++++ b/drivers/gpu/mediatek/gpu_rgx/m1.13ED5776728/services/server/devices/rogue/rgxta3d.c
+@@ -62,6 +62,7 @@
+ #include "rgx_memallocflags.h"
+ #include "rgxccb.h"
+ #include "rgxhwperf.h"
++#include "rgxfairsched.h"
+ #include "ospvr_gputrace.h"
+ #include "rgxsyncutils.h"
+ #include "htbuffer.h"
+@@ -172,6 +173,7 @@
+ #define RC_CLEANUP_TA_COMPLETE		(1 << 0)
+ #define RC_CLEANUP_3D_COMPLETE		(1 << 1)
+ 	DLLIST_NODE					sListNode;
++	struct rgx_fair_sched_entity		sFairSched;
+ 	SYNC_ADDR_LIST				sSyncAddrListTAFence;
+ 	SYNC_ADDR_LIST				sSyncAddrListTAUpdate;
+ 	SYNC_ADDR_LIST				sSyncAddrList3DFence;
+@@ -3073,6 +3075,12 @@
+ 		OSWRLockReleaseWrite(psDevInfo->hRenderCtxListLock);
+ 	}
+ 
++	rgx_fair_sched_add(&psRenderContext->sFairSched,
++			ui32Priority,
++			psRenderContext->sTAData.psServerCommonContext,
++			psRenderContext->s3DData.psServerCommonContext,
++			NULL);
++
+ 	*ppsRenderContext = psRenderContext;
+ 	return PVRSRV_OK;
+ 
+@@ -3119,6 +3127,8 @@
+ 	dllist_remove_node(&(psRenderContext->sListNode));
+ 	OSWRLockReleaseWrite(psDevInfo->hRenderCtxListLock);
+ 
++	rgx_fair_sched_remove(&psRenderContext->sFairSched);
++
+ #if defined(SUPPORT_BUFFER_SYNC)
+ 	pvr_buffer_sync_context_destroy(psRenderContext->psBufferSyncContext);
+ #endif
+@@ -3350,6 +3360,49 @@
+ }
+ #endif /* (ENABLE_TA3D_UFO_DUMP == 1) */
+ 
++/* The caller holds the lock of the render context. */
++static PVRSRV_ERROR _SetRenderContextPriority(RGX_SERVER_RENDER_CONTEXT *psRenderContext,
++		IMG_UINT32 ui32Priority)
++{
++	PVRSRV_ERROR eError;
++
++	if (psRenderContext->sTAData.ui32Priority != ui32Priority)
++	{
++		eError = ContextSetPriority(psRenderContext->sTAData.psServerCommonContext,
++				NULL,
++				psRenderContext->psDeviceNode->pvDevice,
++				ui32Priority,
++				RGXFWIF_DM_GEOM);
++		if (eError != PVRSRV_OK)
++		{
++			PVR_DPF((PVR_DBG_ERROR,
++					 "%s: Failed to set the priority of the TA part of the rendercontext (%s)",
++					 __func__, PVRSRVGetErrorString(eError)));
++			return eError;
++		}
++		psRenderContext->sTAData.ui32Priority = ui32Priority;
++	}
++
++	if (psRenderContext->s3DData.ui32Priority != ui32Priority)
++	{
++		eError = ContextSetPriority(psRenderContext->s3DData.psServerCommonContext,
++				NULL,
++				psRenderContext->psDeviceNode->pvDevice,
++				ui32Priority,
++				RGXFWIF_DM_3D);
++		if (eError != PVRSRV_OK)
++		{
++			PVR_DPF((PVR_DBG_ERROR,
++					 "%s: Failed to set the priority of the 3D part of the rendercontext (%s)",
++					 __func__, PVRSRVGetErrorString(eError)));
++			return eError;
++		}
++		psRenderContext->s3DData.ui32Priority = ui32Priority;
++	}
++
++	return PVRSRV_OK;
++}
++
+ /*
+  * PVRSRVRGXKickTA3DKM
+  */
+@@ -3630,6 +3683,10 @@
+ 
+ 	OSLockAcquire(psRenderContext->hLock);
+ 
++	/* The job runs at the old priority if the new one cannot be set */
++	(void) _SetRenderContextPriority(psRenderContext,
++			rgx_fair_sched_submit(&psRenderContext->sFairSched));
++
+ 	ui32TAFenceCount = ui32ClientTAFenceCount;
+ 	ui323DFenceCount = ui32Client3DFenceCount;
+ 	ui32TAUpdateCount = ui32ClientTAUpdateCount;
+@@ -5287,51 +5344,14 @@
+ {
+ 	PVRSRV_ERROR eError;
+ 
++	PVR_UNREFERENCED_PARAMETER(psConnection);
+ 	PVR_UNREFERENCED_PARAMETER(psDeviceNode);
+ 
+ 	OSLockAcquire(psRenderContext->hLock);
+-
+-	if (psRenderContext->sTAData.ui32Priority != ui32Priority)
+-	{
+-		eError = ContextSetPriority(psRenderContext->sTAData.psServerCommonContext,
+-				psConnection,
+-				psRenderContext->psDeviceNode->pvDevice,
+-				ui32Priority,
+-				RGXFWIF_DM_GEOM);
+-		if (eError != PVRSRV_OK)
+-		{
+-			PVR_DPF((PVR_DBG_ERROR,
+-					 "%s: Failed to set the priority of the TA part of the rendercontext (%s)",
+-					 __func__, PVRSRVGetErrorString(eError)));
+-			goto fail_tacontext;
+-		}
+-		psRenderContext->sTAData.ui32Priority = ui32Priority;
+-	}
+-
+-	if (psRenderContext->s3DData.ui32Priority != ui32Priority)
+-	{
+-		eError = ContextSetPriority(psRenderContext->s3DData.psServerCommonContext,
+-				psConnection,
+-				psRenderContext->psDeviceNode->pvDevice,
+-				ui32Priority,
+-				RGXFWIF_DM_3D);
+-		if (eError != PVRSRV_OK)
+-		{
+-			PVR_DPF((PVR_DBG_ERROR,
+-					 "%s: Failed to set the priority of the 3D part of the rendercontext (%s)",
+-					 __func__, PVRSRVGetErrorString(eError)));
+-			goto fail_3dcontext;
+-		}
+-		psRenderContext->s3DData.ui32Priority = ui32Priority;
+-	}
+-
++	eError = _SetRenderContextPriority(psRenderContext,
++			rgx_fair_sched_set_priority(&psRenderContext->sFairSched, ui32Priority));
+ 	OSLockRelease(psRenderContext->hLock);
+-	return PVRSRV_OK;
+ 
+-fail_3dcontext:
+-fail_tacontext:
+-	OSLockRelease(psRenderContext->hLock);
+-	PVR_ASSERT(eError != PVRSRV_OK);
+ 	return eError;
+ }
+ 

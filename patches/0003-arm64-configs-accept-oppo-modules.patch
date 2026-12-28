@@ -1,0 +1,19 @@
+Subject: arm64: configs: accept OPPO's modules
+
+The driver modules on the phone are signed with a key that only OPPO has. Do
+not refuse modules because of an unknown signature.
+
+Changed by Galih Tama in December 2026.
+
+diff -urN a/arch/arm64/configs/k79v1_64_defconfig b/arch/arm64/configs/k79v1_64_defconfig
+--- a/arch/arm64/configs/k79v1_64_defconfig
++++ b/arch/arm64/configs/k79v1_64_defconfig
+@@ -689,7 +689,7 @@
+ 
+ #ifdef OPLUS_FEATURE_SECURITY_COMMON
+ CONFIG_MODULE_SIG=y
+-CONFIG_MODULE_SIG_FORCE=y
++# CONFIG_MODULE_SIG_FORCE is not set
+ CONFIG_MODULE_SIG_ALL=y
+ CONFIG_MODULE_SIG_SHA512=y
+ #endif /* OPLUS_FEATURE_SECURITY_COMMON */

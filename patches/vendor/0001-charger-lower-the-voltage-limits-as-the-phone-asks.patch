@@ -1,0 +1,137 @@
+The device tree of the phone asks for charging voltages that are 40 mV lower,
+through the property oplus_spec,dec-vol-fv-mv. The kernel that OPPO ships obeys
+it, but the published source does not know it and charges the battery to
+4.435 V instead of 4.395 V.
+
+Read the property, and lower the voltage that is set in the charger and the
+limits for a full battery, for recharging, for the end of the fast charge and
+for overvoltage. As in the shipped kernel, the reduction is at most 150 mV.
+
+Changed by Galih Tama in December 2026.
+
+diff -urN a/vendor/oplus/kernel/charger/oplus_charger.c b/vendor/oplus/kernel/charger/oplus_charger.c
+--- a/vendor/oplus/kernel/charger/oplus_charger.c
++++ b/vendor/oplus/kernel/charger/oplus_charger.c
+@@ -98,6 +98,7 @@
+ #define UPDATE_TIME 1
+ #define QC_SWITCH_VOL 7500
+ 
++#define VFLOAT_DEC_MAX_MV		150
+ #define OPLUS_CHG_UPDATE_INTERVAL_SEC 		5
+ #define OPLUS_CHG_UPDATE_NO_CHARGE_INTERVAL_SEC 	10
+ /* first run after init 10s */
+@@ -4654,6 +4655,13 @@
+ 	if (rc < 0) {
+ 		chip->limits.vbatt_hv_thr = 4500;
+ 	}
++	rc = of_property_read_u32(node, "oplus_spec,dec-vol-fv-mv",
++			&chip->limits.vfloat_dec_mv);
++	if (rc < 0) {
++		chip->limits.vfloat_dec_mv = 0;
++	}
++	chip->limits.vfloat_dec_mv = min_t(u32, chip->limits.vfloat_dec_mv, VFLOAT_DEC_MAX_MV);
++	chg_err("vfloat_dec_mv = %u\n", chip->limits.vfloat_dec_mv);
+ 	rc = of_property_read_u32(node, "qcom,vfloat_step_mv",
+ 			&chip->limits.vfloat_step_mv);
+ 	if (rc < 0) {
+@@ -5812,7 +5820,7 @@
+ 			&& flv > chip->limits.short_c_bat_vfloat_mv) {
+ 		flv = chip->limits.short_c_bat_vfloat_mv;
+ 	}
+-	return flv;
++	return flv - chip->limits.vfloat_dec_mv;
+ }
+ 
+ static void oplus_chg_set_float_voltage(struct oplus_chg_chip *chip)
+@@ -5881,6 +5889,8 @@
+ #define VFLOAT_OVER_NUM		2
+ static void oplus_chg_vfloat_over_check(struct oplus_chg_chip *chip)
+ {
++	int batt_volt = chip->batt_volt + chip->limits.vfloat_dec_mv;
++
+ 	if (!chip->mmi_chg) {
+ 		return;
+ 	}
+@@ -5908,22 +5918,22 @@
+ 
+ 	//if (!((oplus_vooc_get_fastchg_to_normal()== true) || (oplus_vooc_get_fastchg_to_warm() == true))) {
+ 	if(chip->limits.sw_vfloat_over_protect_enable) {
+-		if ((chip->batt_volt >= chip->limits.cold_vfloat_over_sw_limit
++		if ((batt_volt >= chip->limits.cold_vfloat_over_sw_limit
+ 					&& chip->tbatt_status == BATTERY_STATUS__COLD_TEMP
+ 					&& (chip->stop_voter & CHG_STOP_VOTER__VBAT_OVP) == 0)
+-				||(chip->batt_volt >= chip->limits.little_cold_vfloat_over_sw_limit
++				||(batt_volt >= chip->limits.little_cold_vfloat_over_sw_limit
+ 					&& chip->tbatt_status == BATTERY_STATUS__LITTLE_COLD_TEMP)
+-				||(chip->batt_volt >= chip->limits.cool_vfloat_over_sw_limit
++				||(batt_volt >= chip->limits.cool_vfloat_over_sw_limit
+ 					&& chip->tbatt_status == BATTERY_STATUS__COOL_TEMP)
+-				||(chip->batt_volt >= chip->limits.little_cool_vfloat_over_sw_limit
++				||(batt_volt >= chip->limits.little_cool_vfloat_over_sw_limit
+ 					&& chip->tbatt_status == BATTERY_STATUS__LITTLE_COOL_TEMP)
+-				||(chip->batt_volt >= chip->limits.normal_vfloat_over_sw_limit
++				||(batt_volt >= chip->limits.normal_vfloat_over_sw_limit
+ 					&& chip->tbatt_status == BATTERY_STATUS__NORMAL)
+-				||(chip->batt_volt >= chip->limits.warm_vfloat_over_sw_limit
++				||(batt_volt >= chip->limits.warm_vfloat_over_sw_limit
+ 					&& chip->tbatt_status == BATTERY_STATUS__WARM_TEMP
+ 					&& (chip->stop_voter & CHG_STOP_VOTER__VBAT_OVP) == 0)
+ 				||(((!chip->authenticate) ||(!chip->hmac))
+-					&& (chip->batt_volt >= chip->limits.non_standard_vfloat_over_sw_limit))) {
++					&& (batt_volt >= chip->limits.non_standard_vfloat_over_sw_limit))) {
+ 			chip->limits.vfloat_over_counts++;
+ 			if (chip->limits.vfloat_over_counts > VFLOAT_OVER_NUM) {
+ 				chip->limits.vfloat_over_counts = 0;
+@@ -10049,6 +10059,7 @@
+ 	if (oplus_short_c_batt_is_prohibit_chg(chip)) {
+ 		vbatt_full_vol_sw = chip->limits.short_c_bat_vfloat_sw_limit;
+ 	}
++	vbatt_full_vol_sw -= chip->limits.vfloat_dec_mv;
+ 	/* use SW Vfloat to check */
+ 	if (chip->batt_volt > vbatt_full_vol_sw) {
+ 		if (chip->icharging < 0 && (chip->icharging * -1) <= chip->limits.iterm_ma) {
+@@ -10181,6 +10192,7 @@
+ 		sub_vbatt_full_vol_sw,
+ 		chip->limits.iterm_ma);
+ #endif
++	sub_vbatt_full_vol_sw -= chip->limits.vfloat_dec_mv;
+ 	/* use SW Vfloat to check */
+ 	if (chip->sub_batt_volt > sub_vbatt_full_vol_sw) {
+ 		if (chip->sub_batt_icharging < 0 && (chip->sub_batt_icharging * -1) <= chip->limits.sub_iterm_ma) {
+@@ -10320,6 +10332,7 @@
+ 		return false;
+ 	}
+ 
++	ffc_vfloat_sw_limit -= chip->limits.vfloat_dec_mv;
+ 	if (chip->sub_batt_volt > ffc_vfloat_sw_limit) {
+ 		chg_err("sub_vbat_ffc_end !!! sub_batt_volt:%d, ffc_vfloat_sw_limit:%d, fastchg_ffc_status:%d",
+ 				chip->sub_batt_volt, ffc_vfloat_sw_limit, chip->ffc_temp_status);
+@@ -10384,7 +10397,8 @@
+ 			sub_ibat_ffc_end_status = oplus_chg_check_sub_ibat_ffc_end(chip);
+ 		}
+ 		if (chip->fastchg_ffc_status == 1) {
+-			if (chip->batt_volt >= chip->limits.ffc1_normal_vfloat_sw_limit || sub_vbat_ffc_end_status) {
++			ffc_vfloat_sw_limit = chip->limits.ffc1_normal_vfloat_sw_limit - chip->limits.vfloat_dec_mv;
++			if (chip->batt_volt >= ffc_vfloat_sw_limit || sub_vbat_ffc_end_status) {
+ 				vffc1_counts ++;
+ 				if (vffc1_counts >= FFC_VOLT_COUNTS) {
+ 					oplus_chg_turn_on_ffc2(chip);
+@@ -10428,6 +10442,7 @@
+ 				ffc_vfloat_sw_limit = chip->limits.ffc2_warm_vfloat_sw_limit;
+ 			else
+ 				ffc_vfloat_sw_limit = chip->limits.ffc2_normal_vfloat_sw_limit;
++			ffc_vfloat_sw_limit -= chip->limits.vfloat_dec_mv;
+ 			if (chip->batt_volt >= ffc_vfloat_sw_limit  || sub_vbat_ffc_end_status) {
+ 				vffc2_counts ++;
+ 				if (vffc2_counts >= FFC_VOLT_COUNTS) {
+diff -urN a/vendor/oplus/kernel/charger/oplus_charger.h b/vendor/oplus/kernel/charger/oplus_charger.h
+--- a/vendor/oplus/kernel/charger/oplus_charger.h
++++ b/vendor/oplus/kernel/charger/oplus_charger.h
+@@ -717,6 +717,7 @@
+ 	int vbatt_full_thr;
+ 	int vbatt_hv_thr;
+ 	int vfloat_step_mv;
++	u32 vfloat_dec_mv;				/*lowers every charging voltage limit*/
+ 	int vfloat_sw_set;
+ 	int vfloat_over_counts;
+ 	int non_standard_vfloat_sw_limit;				/*sw full*/

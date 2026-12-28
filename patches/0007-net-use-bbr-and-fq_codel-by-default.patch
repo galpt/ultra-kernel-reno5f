@@ -1,0 +1,35 @@
+Subject: net: use BBR and fq_codel by default
+
+Android writes "bic" to net.ipv4.tcp_congestion_control as it starts. Leave
+BIC out of the kernel, so that the write fails and the default stays.
+
+Changed by Galih Tama in December 2026.
+
+diff -urN a/arch/arm64/configs/k79v1_64_defconfig b/arch/arm64/configs/k79v1_64_defconfig
+--- a/arch/arm64/configs/k79v1_64_defconfig
++++ b/arch/arm64/configs/k79v1_64_defconfig
+@@ -71,7 +71,12 @@
+ # CONFIG_CORE_DUMP_DEFAULT_ELF_HEADERS is not set
+ CONFIG_MEMORY_FAILURE=y
+ CONFIG_ZSMALLOC=y
+-CONFIG_DEFAULT_BIC=y
++# CONFIG_TCP_CONG_BIC is not set
++CONFIG_TCP_CONG_BBR=y
++CONFIG_DEFAULT_BBR=y
++CONFIG_NET_SCH_FQ_CODEL=y
++CONFIG_NET_SCH_DEFAULT=y
++CONFIG_DEFAULT_FQ_CODEL=y
+ CONFIG_NETFILTER_XT_TARGET_CHECKSUM=m
+ CONFIG_NETFILTER_XT_TARGET_LOG=m
+ CONFIG_NETFILTER_XT_MATCH_ADDRTYPE=m
+diff -urN a/drivers/misc/mediatek/Kconfig.default b/drivers/misc/mediatek/Kconfig.default
+--- a/drivers/misc/mediatek/Kconfig.default
++++ b/drivers/misc/mediatek/Kconfig.default
+@@ -443,7 +443,6 @@
+ 	select POWER_RESET
+ 	select SYSCON_REBOOT_MODE
+ 	select TCP_CONG_ADVANCED
+-	select TCP_CONG_BIC
+ 	select TMPFS
+ 	select USB_CONFIGFS_F_MTP
+ 	select USB_CONFIGFS_F_PTP

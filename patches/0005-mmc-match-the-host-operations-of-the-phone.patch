@@ -1,0 +1,18 @@
+The kernel that OPPO ships has one more host operation than the source that it
+published. The radio drivers of the phone are built against it, and are refused
+because the versions of the sdio functions differ. No driver in this source
+provides the operation, so the core does not call it.
+
+Changed by Galih Tama in December 2026.
+
+diff -urN a/include/linux/mmc/host.h b/include/linux/mmc/host.h
+--- a/include/linux/mmc/host.h
++++ b/include/linux/mmc/host.h
+@@ -164,6 +164,7 @@
+ 					 int card_drv, int *drv_type);
+ 	void	(*hw_reset)(struct mmc_host *host);
+ 	void	(*card_event)(struct mmc_host *host);
++	void	(*remove_bad_sdcard)(struct mmc_host *host);
+ 
+ 	/*
+ 	 * Optional callback to support controllers with HW issues for multiple

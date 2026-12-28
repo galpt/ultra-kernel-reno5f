@@ -1,0 +1,42 @@
+Subject: tcp: make up for late pacing timers
+
+Port of commit a7a2563064e9 ("tcp: mitigate scheduling jitter in EDT pacing
+model") to the pacing timer of Linux 4.19. Without it the delays of the timer
+add up, and BBR v3 stays below the speed of the connection.
+
+Changed by Galih Tama in December 2026.
+
+--- a/net/ipv4/tcp_output.c
++++ b/net/ipv4/tcp_output.c
+@@ -971,7 +971,9 @@
+ 
+ static void tcp_internal_pacing(struct sock *sk, const struct sk_buff *skb)
+ {
+-	u64 len_ns;
++	struct tcp_sock *tp = tcp_sk(sk);
++	u64 len_ns, now;
++	s64 credit;
+ 	u32 rate;
+ 
+ 	if (!tcp_needs_internal_pacing(sk))
+@@ -982,8 +984,18 @@
+ 
+ 	len_ns = (u64)skb->len * NSEC_PER_SEC;
+ 	do_div(len_ns, rate);
+-	hrtimer_start(&tcp_sk(sk)->pacing_timer,
+-		      ktime_add_ns(ktime_get(), len_ns),
++	now = ktime_get_ns();
++
++	/* The timer still holds the time at which this skb was due. Take the
++	 * delay since then into account, so that late timers do not add up to
++	 * a lower rate. Trust sk_pacing_rate only after 10 packets, since the
++	 * first estimates can be off.
++	 */
++	credit = now - ktime_to_ns(hrtimer_get_expires(&tp->pacing_timer));
++	if (tp->data_segs_out >= 10 && credit > 0)
++		len_ns -= min_t(u64, len_ns / 2, credit);
++
++	hrtimer_start(&tp->pacing_timer, ns_to_ktime(now + len_ns),
+ 		      HRTIMER_MODE_ABS_PINNED_SOFT);
+ 	sock_hold(sk);
+ }
