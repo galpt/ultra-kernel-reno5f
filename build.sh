@@ -82,7 +82,7 @@ kmake() {
 
 echo ">> configuring"
 kmake "$DEFCONFIG"
-for option in SCHED_FLOW DEFAULT_BBR NET_SCH_AUTOSHAPE MQ_IOSCHED_KYBER; do
+for option in SCHED_FLOW DEFAULT_BBR NET_SCH_AUTOSHAPE MQ_IOSCHED_KYBER LRU_GEN_ENABLED; do
 	grep -q "^CONFIG_$option=y" "$OUT/.config"
 done
 

@@ -1,0 +1,197 @@
+Subject: mm: swap: do not map stale pages from zram
+
+A compressed page was freed in zram as soon as it had been read once. Another
+reader of the same page could then get a page of zeros. Port to Linux 4.19 what
+later versions changed for this:
+
+  e914d8f00391 mm: fix unexpected zeroed page mapping with zram swap
+  13ddaf26be32 mm/swap: fix race when skipping swapcache
+
+Those who wait for the first reader are woken up by it.
+
+Changed by Galih Tama in December 2026.
+
+--- a/include/linux/swap.h
++++ b/include/linux/swap.h
+@@ -495,6 +495,7 @@
+ extern void swap_shmem_alloc(swp_entry_t);
+ extern int swap_duplicate(swp_entry_t);
+ extern int swapcache_prepare(swp_entry_t);
++extern void swapcache_clear(swp_entry_t entry);
+ extern void swap_free(swp_entry_t);
+ extern void swapcache_free_entries(swp_entry_t *entries, int n);
+ extern int free_swap_and_cache(swp_entry_t);
+@@ -566,6 +567,10 @@
+ {
+ }
+ 
++static inline void swapcache_clear(swp_entry_t entry)
++{
++}
++
+ static inline void put_swap_page(struct page *page, swp_entry_t swp)
+ {
+ }
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -3172,6 +3172,16 @@
+ }
+ EXPORT_SYMBOL(unmap_mapping_range);
+ 
++/* Those who wait for a swap-in that does not use the swap cache */
++static DECLARE_WAIT_QUEUE_HEAD(swapcache_wq);
++
++static void swapin_done(swp_entry_t entry)
++{
++	swapcache_clear(entry);
++	if (waitqueue_active(&swapcache_wq))
++		wake_up(&swapcache_wq);
++}
++
+ /*
+  * We enter with non-exclusive mmap_sem (to exclude vma changes,
+  * but allow concurrent faults), and pte mapped but not yet locked.
+@@ -3189,6 +3199,7 @@
+ 	pte_t pte;
+ 	int locked;
+ 	int exclusive = 0;
++	bool need_clear_cache = false;
+ 	vm_fault_t ret = 0;
+ 
+ 	ret = pte_unmap_same(vmf);
+@@ -3237,6 +3248,21 @@
+ 
+ 		if (si->flags & SWP_SYNCHRONOUS_IO &&
+ 				__swap_count(si, entry) == 1) {
++			/*
++			 * Keep others from reading the entry until its page is
++			 * mapped. They could map a stale copy of it otherwise.
++			 */
++			if (swapcache_prepare(entry)) {
++				DECLARE_WAITQUEUE(wait, current);
++
++				delayacct_clear_flag(DELAYACCT_PF_SWAPIN);
++				add_wait_queue(&swapcache_wq, &wait);
++				schedule_timeout_uninterruptible(1);
++				remove_wait_queue(&swapcache_wq, &wait);
++				goto out;
++			}
++			need_clear_cache = true;
++
+ 			/* skip swapcache */
+ 			page = alloc_page_vma(GFP_HIGHUSER_MOVABLE, vma,
+ 							vmf->address);
+@@ -3410,6 +3436,8 @@
+ unlock:
+ 	pte_unmap_unlock(vmf->pte, vmf->ptl);
+ out:
++	if (need_clear_cache)
++		swapin_done(entry);
+ 	return ret;
+ out_nomap:
+ 	pte_unmap_unlock(vmf->pte, vmf->ptl);
+@@ -3423,6 +3451,8 @@
+ 		unlock_page(swapcache);
+ 		put_page(swapcache);
+ 	}
++	if (need_clear_cache)
++		swapin_done(entry);
+ 	return ret;
+ }
+ 
+--- a/mm/page_io.c
++++ b/mm/page_io.c
+@@ -72,55 +72,6 @@
+ 	bio_put(bio);
+ }
+ 
+-static void swap_slot_free_notify(struct page *page)
+-{
+-	struct swap_info_struct *sis;
+-	struct gendisk *disk;
+-	swp_entry_t entry;
+-
+-	/*
+-	 * There is no guarantee that the page is in swap cache - the software
+-	 * suspend code (at least) uses end_swap_bio_read() against a non-
+-	 * swapcache page.  So we must check PG_swapcache before proceeding with
+-	 * this optimization.
+-	 */
+-	if (unlikely(!PageSwapCache(page)))
+-		return;
+-
+-	sis = page_swap_info(page);
+-	if (!(sis->flags & SWP_BLKDEV))
+-		return;
+-
+-	/*
+-	 * The swap subsystem performs lazy swap slot freeing,
+-	 * expecting that the page will be swapped out again.
+-	 * So we can avoid an unnecessary write if the page
+-	 * isn't redirtied.
+-	 * This is good for real swap storage because we can
+-	 * reduce unnecessary I/O and enhance wear-leveling
+-	 * if an SSD is used as the as swap device.
+-	 * But if in-memory swap device (eg zram) is used,
+-	 * this causes a duplicated copy between uncompressed
+-	 * data in VM-owned memory and compressed data in
+-	 * zram-owned memory.  So let's free zram-owned memory
+-	 * and make the VM-owned decompressed page *dirty*,
+-	 * so the page should be swapped out somewhere again if
+-	 * we again wish to reclaim it.
+-	 */
+-	disk = sis->bdev->bd_disk;
+-	entry.val = page_private(page);
+-	if (disk->fops->swap_slot_free_notify &&
+-			__swap_count(sis, entry) == 1) {
+-		unsigned long offset;
+-
+-		offset = swp_offset(entry);
+-
+-		SetPageDirty(page);
+-		disk->fops->swap_slot_free_notify(sis->bdev,
+-				offset);
+-	}
+-}
+-
+ static void end_swap_bio_read(struct bio *bio)
+ {
+ 	struct page *page = bio_first_page_all(bio);
+@@ -136,7 +87,6 @@
+ 	}
+ 
+ 	SetPageUptodate(page);
+-	swap_slot_free_notify(page);
+ out:
+ 	unlock_page(page);
+ 	WRITE_ONCE(bio->bi_private, NULL);
+@@ -388,11 +338,6 @@
+ 
+ 	ret = bdev_read_page(sis->bdev, map_swap_page(page, &sis->bdev), page);
+ 	if (!ret) {
+-		if (trylock_page(page)) {
+-			swap_slot_free_notify(page);
+-			unlock_page(page);
+-		}
+-
+ 		count_vm_event(PSWPIN);
+ 		goto out;
+ 	}
+--- a/mm/swapfile.c
++++ b/mm/swapfile.c
+@@ -3543,6 +3543,15 @@
+ 	return __swap_duplicate(entry, SWAP_HAS_CACHE);
+ }
+ 
++/* Undo swapcache_prepare() of a swap-in that did not use the swap cache. */
++void swapcache_clear(swp_entry_t entry)
++{
++	struct swap_info_struct *p = _swap_info_get(entry);
++
++	if (p && !__swap_entry_free(p, entry, SWAP_HAS_CACHE))
++		free_swap_slot(entry);
++}
++
+ struct swap_info_struct *swp_swap_info(swp_entry_t entry)
+ {
+ 	return swap_type_to_swap_info(swp_type(entry));

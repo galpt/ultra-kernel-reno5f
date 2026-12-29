@@ -78,8 +78,8 @@ jobs:
           name: ${{ github.ref_name }}
           tag_name: ${{ github.ref_name }}
           body: |
-            Linux 4.19.191 with the flow CPU scheduler, BBR v3, CAKE, Kyber and
-            fair sharing of the graphics chip, for the
+            Linux 4.19.191 with the flow scheduler for the CPU and the graphics
+            chip, BBR v3, CAKE, Kyber and the multi-gen LRU, for the
             **OPPO Reno5 F (CPH2217, MT6779)** only.
 
             `Image.gz` is a bare kernel image and cannot be flashed as it is.

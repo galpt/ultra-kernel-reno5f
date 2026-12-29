@@ -1,9 +1,9 @@
-Subject: gpu: rgx: share the chip fairly
+Subject: gpu: rgx: schedule the chip with flow
 
-Measure how long the jobs of each context run on the graphics chip, and lower
-the priority of those that had more than their share. The accounting follows
-the fair policy of the DRM scheduler, drivers/gpu/drm/scheduler/sched_rq.c in
-Linux 7.4.
+Measure how long the jobs of each context run on the graphics chip, and set the
+priority of the context by the formulas of flow, the CPU scheduler of patch
+0001. Brief and frequent work gets high priority, and contexts that are due
+later than the others get low priority.
 
 Changed by Galih Tama in December 2026.
 
@@ -13,10 +13,18 @@ Changed by Galih Tama in December 2026.
  	services/server/devices/rgxshader.o \
  	services/server/devices/rgxfwtrace_strings.o \
  	services/server/devices/rogue/rgxutils.o \
-+	services/server/devices/rogue/rgxfairsched.o \
++	services/server/devices/rogue/rgxflowsched.o \
  	services/server/devices/rogue/rgxhwperf.o \
  	services/server/devices/rogue/rgxfwimageutils.o \
  	services/server/devices/rogue/rgxfwutils.o \
+@@ -258,4 +259,7 @@
+ 	-I$(srctree)/drivers/gpu/mediatek/gpu_bm \
+ 	-I$(srctree)/drivers/misc/mediatek/include/mt-plat \
+ 
++# The formulas that it shares with the CPU scheduler
++CFLAGS_rgxflowsched.o := -I$(srctree)/kernel/sched
++
+ obj-$(CONFIG_MTK_GPU_SUPPORT) += pvrsrvkm.o
 --- a/drivers/gpu/mediatek/gpu_rgx/m1.13ED5776728/services/server/devices/rogue/rgxccb.c
 +++ b/drivers/gpu/mediatek/gpu_rgx/m1.13ED5776728/services/server/devices/rogue/rgxccb.c
 @@ -1500,6 +1500,11 @@
@@ -49,7 +57,7 @@ Changed by Galih Tama in December 2026.
  #include "rgxhwperf.h"
  #include "ospvr_gputrace.h"
  #include "htbuffer.h"
-+#include "rgxfairsched.h"
++#include "rgxflowsched.h"
  
  #include "sync_server.h"
  #include "sync_internal.h"
@@ -57,7 +65,7 @@ Changed by Galih Tama in December 2026.
  	DEVMEM_MEMDESC				*psFWFrameworkMemDesc;
  	DEVMEM_MEMDESC				*psFWComputeContextStateMemDesc;
  	DLLIST_NODE					sListNode;
-+	struct rgx_fair_sched_entity		sFairSched;
++	struct rgx_flow_sched_entity		sFlowSched;
 +	IMG_UINT32					ui32Priority;
  	SYNC_ADDR_LIST				sSyncAddrListFence;
  	SYNC_ADDR_LIST				sSyncAddrListUpdate;
@@ -67,7 +75,7 @@ Changed by Galih Tama in December 2026.
  	}
  
 +	psComputeContext->ui32Priority = ui32Priority;
-+	rgx_fair_sched_add(&psComputeContext->sFairSched, ui32Priority,
++	rgx_flow_sched_add(&psComputeContext->sFlowSched, ui32Priority,
 +					   NULL, NULL, psComputeContext->psServerCommonContext);
 +
  	*ppsComputeContext = psComputeContext;
@@ -77,7 +85,7 @@ Changed by Galih Tama in December 2026.
  
  	/* ... it has so we can free its resources */
  
-+	rgx_fair_sched_remove(&psComputeContext->sFairSched);
++	rgx_flow_sched_remove(&psComputeContext->sFlowSched);
 +
  	OSWRLockAcquireWrite(psDevInfo->hComputeCtxListLock);
  	dllist_remove_node(&(psComputeContext->sListNode));
@@ -121,7 +129,7 @@ Changed by Galih Tama in December 2026.
  
 +	/* The job runs at the old priority if the new one cannot be set */
 +	(void) _SetComputeContextPriority(psComputeContext,
-+									  rgx_fair_sched_submit(&psComputeContext->sFairSched));
++									  rgx_flow_sched_submit(&psComputeContext->sFlowSched));
 +
  	eError = SyncAddrListPopulate(&psComputeContext->sSyncAddrListFence,
  									0,
@@ -145,61 +153,83 @@ Changed by Galih Tama in December 2026.
 -		PVR_DPF((PVR_DBG_ERROR, "%s: Failed to set the priority of the compute context (%s)", __func__, PVRSRVGetErrorString(eError)));
 -	}
 +	eError = _SetComputeContextPriority(psComputeContext,
-+										rgx_fair_sched_set_priority(&psComputeContext->sFairSched,
++										rgx_flow_sched_set_priority(&psComputeContext->sFlowSched,
 +																	ui32Priority));
  
  	OSLockRelease(psComputeContext->hLock);
  	return eError;
---- a/drivers/gpu/mediatek/gpu_rgx/m1.13ED5776728/services/server/devices/rogue/rgxfairsched.c
-+++ b/drivers/gpu/mediatek/gpu_rgx/m1.13ED5776728/services/server/devices/rogue/rgxfairsched.c
-@@ -0,0 +1,349 @@
-+// SPDX-License-Identifier: MIT OR GPL-2.0
+--- a/drivers/gpu/mediatek/gpu_rgx/m1.13ED5776728/services/server/devices/rogue/rgxflowsched.c
++++ b/drivers/gpu/mediatek/gpu_rgx/m1.13ED5776728/services/server/devices/rogue/rgxflowsched.c
+@@ -0,0 +1,453 @@
++// SPDX-License-Identifier: GPL-2.0
 +/*
-+ * Fair scheduling of the contexts that share the graphics chip.
++ * Scheduling of the contexts that share the graphics chip, after flow, the CPU
++ * scheduler of this kernel.
 + *
-+ * The firmware picks the next job itself. Between contexts of the same priority
-+ * it takes turns by job, so a context with long jobs gets more of the chip than
-+ * one with short jobs. This file measures how long the jobs of each context run
-+ * and keeps a virtual runtime per context, as the fair policy of the Linux DRM
-+ * scheduler does (drivers/gpu/drm/scheduler/sched_rq.c). Where that scheduler
-+ * runs the context with the least virtual runtime next, this one lowers the
-+ * priority of the contexts that had more than the average, and the firmware
-+ * runs the others first.
++ * A context is to the chip what a task is to a CPU. It wakes up when it submits
++ * a job while it has none, and sleeps once its last job is finished. How long
++ * its jobs run in between is its burst. The formulas of flow, which the CPU
++ * scheduler uses as well, turn this into a latency criticality, a virtual time
++ * and a deadline.
 + *
-+ * Only contexts of medium priority take part. The firmware already runs high
-+ * priority before and low priority after all of them.
++ * The firmware picks the next job itself, and a job is not cut into slices. All
++ * that can be chosen is the priority of a context: the firmware takes turns by
++ * job between contexts of the same priority, and interrupts a job for one of a
++ * higher priority. A context gets
 + *
-+ * Copyright 2015 Advanced Micro Devices, Inc.
-+ * Copyright (c) 2025 Valve Corporation
-+ * Copyright (c) 2026 Galih Tama
++ *  - high priority if it is latency critical and only needs the chip briefly,
++ *  - medium priority if its deadline is not later than the average, and
++ *  - low priority otherwise.
++ *
++ * Only contexts that ask for medium priority take part.
++ *
++ * Copyright (c) 2026 Galih Tama <galpt@v.recipes>
 + */
++#include <linux/kernel.h>
 +#include <linux/ktime.h>
++#include <linux/math64.h>
 +#include <linux/spinlock.h>
++#include <linux/string.h>
 +
 +#include "rgxccb.h"
-+#include "rgxfairsched.h"
++#include "rgxflowsched.h"
++#include "flow_calc.h"
 +
 +/* Priorities of the firmware */
 +#define PRIORITY_LOW	0U
 +#define PRIORITY_MEDIUM	1U
++#define PRIORITY_HIGH	2U
 +
 +static DEFINE_SPINLOCK(lock);
 +static LIST_HEAD(entities);
 +
-+/* What each engine is working on, protected by the lock */
++/* What each engine is working on, protected by the lock like all below */
 +static struct {
-+	struct rgx_fair_sched_entity *entity;
++	struct rgx_flow_sched_entity *entity;
 +	u64 start;
-+} running[RGX_FAIR_SCHED_ENGINES];
++	u32 capacity;
++} running[RGX_FLOW_SCHED_ENGINES];
 +
-+static struct ewma_rgx_fair_sched_avgtime avg_job_us;
++/* The latency criticality of the contexts that submitted jobs lately */
++static struct {
++	u64 start;
++	u32 sum;
++	u32 nr;
++	u32 top;
++	u32 avg;
++	u32 max;
++	u32 bar;
++} scores;
++
++static u64 virtual_clock;
++static u32 top_speed;
 +static u32 last_ordinal = U32_MAX;
 +
-+static bool entity_is_busy(const struct rgx_fair_sched_entity *entity)
++static bool entity_is_busy(const struct rgx_flow_sched_entity *entity)
 +{
 +	int i;
 +
-+	for (i = 0; i < RGX_FAIR_SCHED_ENGINES; i++)
++	for (i = 0; i < RGX_FLOW_SCHED_ENGINES; i++)
 +		if (entity->contexts[i] &&
 +		    !RGXIsIdleCCB(FWCommonContextGetClientCCB(entity->contexts[i])))
 +			return true;
@@ -207,145 +237,222 @@ Changed by Galih Tama in December 2026.
 +	return false;
 +}
 +
-+/* The queued entity with the least virtual runtime, leaving out one of them */
-+static struct rgx_fair_sched_entity *
-+first_entity(const struct rgx_fair_sched_entity *except)
++/* Jobs finish without a call to this file, so look for empty queues here. */
++static void put_idle_entities_to_sleep(void)
 +{
-+	struct rgx_fair_sched_entity *entity, *first = NULL;
++	struct rgx_flow_sched_entity *entity;
 +
-+	list_for_each_entry(entity, &entities, list)
-+		if (entity->queued && entity != except &&
-+		    (!first || entity->vruntime < first->vruntime))
-+			first = entity;
-+
-+	return first;
++	list_for_each_entry(entity, &entities, list) {
++		if (!entity->queued || entity_is_busy(entity))
++			continue;
++		entity->queued = false;
++		flow_end_burst(&entity->flow, entity->stopped);
++	}
 +}
 +
-+/* Keep how far the entity is ahead while it has no jobs. */
-+static void save_vruntime(struct rgx_fair_sched_entity *entity)
++static void advance_clock(u64 vtime)
 +{
-+	const struct rgx_fair_sched_entity *first;
-+
-+	entity->queued = false;
-+	first = first_entity(entity);
-+	if (first && first->vruntime && entity->vruntime > first->vruntime)
-+		entity->vruntime -= first->vruntime;
-+	else
-+		entity->vruntime = 0;
-+}
-+
-+static void restore_vruntime(struct rgx_fair_sched_entity *entity)
-+{
-+	const struct rgx_fair_sched_entity *first = first_entity(entity);
-+
-+	/* Favour the entity with shorter jobs, which is the interactive one. */
-+	if (!entity->vruntime && first)
-+		entity->vruntime =
-+			ewma_rgx_fair_sched_avgtime_read(&entity->avg_job_us) <=
-+			ewma_rgx_fair_sched_avgtime_read(&avg_job_us) ? -1 : 1;
-+	if (first)
-+		entity->vruntime += first->vruntime;
-+	entity->queued = true;
++	if (time_after64(vtime, virtual_clock))
++		virtual_clock = vtime;
 +}
 +
 +/*
-+ * Tells whether the entity has had no more than its share, which is where the
-+ * virtual runtimes of the queued entities have their average.
++ * The clock follows short bursts. When every queued entity computes for long,
++ * it goes on with the one that is behind the others.
 + */
-+static bool entity_is_eligible(const struct rgx_fair_sched_entity *entity)
++static void unfreeze_clock(void)
 +{
-+	const struct rgx_fair_sched_entity *other;
-+	s64 lag = 0;
-+
-+	list_for_each_entry(other, &entities, list)
-+		if (other->queued)
-+			lag += other->vruntime - entity->vruntime;
-+
-+	return lag >= 0;
-+}
-+
-+static void update_vruntime(struct rgx_fair_sched_entity *entity)
-+{
-+	entity->vruntime += entity->runtime - entity->prev_runtime;
-+	entity->prev_runtime = entity->runtime;
-+}
-+
-+/* Jobs finish without a call to this file, so look for empty queues here. */
-+static void remove_idle_entities(void)
-+{
-+	struct rgx_fair_sched_entity *entity;
++	const struct rgx_flow_sched_entity *entity, *first = NULL;
 +
 +	list_for_each_entry(entity, &entities, list)
-+		if (entity->queued && !entity_is_busy(entity))
-+			save_vruntime(entity);
++		if (entity->queued &&
++		    (!first || time_before64(entity->flow.vtime, first->flow.vtime)))
++			first = entity;
++
++	if (first)
++		advance_clock(first->flow.vtime);
 +}
 +
-+void rgx_fair_sched_add(struct rgx_fair_sched_entity *entity, u32 priority,
++/*
++ * Keep the virtual time near the clock, as flow does. A job cannot be cut into
++ * slices, so an entity may lead by what the most expensive job and the one
++ * queued behind it were charged, or short jobs could not catch up with long
++ * ones.
++ */
++static u64 clamp_vtime(u64 vtime)
++{
++	const struct rgx_flow_sched_entity *entity;
++	u64 lead = FLOW_VTIME_LAG_NS;
++	int i;
++
++	list_for_each_entry(entity, &entities, list)
++		for (i = 0; entity->queued && i < RGX_FLOW_SCHED_ENGINES; i++)
++			lead = max(lead, entity->job[i].cost +
++					 entity->job[i].last_cost);
++
++	if (time_after64(vtime, virtual_clock + lead))
++		return virtual_clock + lead;
++	if (time_before64(vtime, virtual_clock - FLOW_VTIME_LAG_NS))
++		return virtual_clock - FLOW_VTIME_LAG_NS;
++	return vtime;
++}
++
++/* Take the score of an entity that submits a job into those of the period. */
++static void note_score(u32 lat_cri, u64 now)
++{
++	if (scores.nr && now - scores.start >= FLOW_PERIOD_NS) {
++		scores.avg = flow_average(scores.avg, scores.sum / scores.nr);
++		scores.max = flow_average(scores.max, scores.top);
++		scores.bar = flow_urgent_bar(scores.avg, scores.max);
++		scores.sum = 0;
++		scores.nr = 0;
++		scores.top = 0;
++	}
++	if (!scores.nr)
++		scores.start = now;
++	scores.sum += lat_cri;
++	scores.nr++;
++	scores.top = max(scores.top, lat_cri);
++}
++
++static u64 entity_deadline(const struct rgx_flow_sched_entity *entity)
++{
++	return entity->flow.vtime +
++	       flow_deadline_offset(&entity->flow, entity->flow.burst);
++}
++
++/*
++ * How much later than the average of the others with jobs the entity is due.
++ * Returns whether there are any others.
++ */
++static bool compare_deadline(const struct rgx_flow_sched_entity *entity, s64 *lag)
++{
++	const struct rgx_flow_sched_entity *other;
++	const u64 deadline = entity_deadline(entity);
++	s64 sum = 0;
++	int nr = 0;
++
++	list_for_each_entry(other, &entities, list) {
++		if (!other->queued || other == entity)
++			continue;
++		sum += (s64)(deadline - entity_deadline(other));
++		nr++;
++	}
++	*lag = nr ? div_s64(sum, nr) : 0;
++
++	return nr;
++}
++
++/*
++ * An entity of high priority interrupts the others, but it also takes turns
++ * with the system. So it has to be done quickly, and all of them together may
++ * only hold up the system for as long as the tasks that wait for a CPU.
++ */
++static bool entity_is_urgent(const struct rgx_flow_sched_entity *entity, s64 lag)
++{
++	const struct sched_flow_entity *flow = &entity->flow;
++	const struct rgx_flow_sched_entity *other;
++	u64 total = flow_expected_burst(flow);
++
++	if (!flow_short_sleeper(flow) || flow->burst >= FLOW_SLEEPER_BURST_NS ||
++	    (lag >= 0 && !flow_reaches_bar(flow->lat_cri, scores.bar)))
++		return false;
++
++	list_for_each_entry(other, &entities, list)
++		if (other != entity && other->queued &&
++		    other->requested == PRIORITY_MEDIUM &&
++		    other->priority == PRIORITY_HIGH)
++			total += flow_expected_burst(&other->flow);
++
++	return total <= FLOW_BUDGET_NS;
++}
++
++static u32 choose_priority(const struct rgx_flow_sched_entity *entity)
++{
++	s64 lag;
++	const bool rivals = compare_deadline(entity, &lag);
++
++	/*
++	 * Low priority makes no difference to an entity that is alone, so it
++	 * keeps that. Otherwise it would be in front again whenever one that
++	 * draws now and then has a pause.
++	 */
++	if (!rivals && entity->priority == PRIORITY_LOW)
++		return PRIORITY_LOW;
++	/* Those that sleep are apart by up to the width of the clamp. */
++	if (lag > 2 * FLOW_VTIME_LAG_NS)
++		return PRIORITY_LOW;
++	return entity_is_urgent(entity, lag) ? PRIORITY_HIGH : PRIORITY_MEDIUM;
++}
++
++static void reset_entity(struct rgx_flow_sched_entity *entity, u32 priority)
++{
++	entity->requested = priority;
++	entity->priority = priority;
++	entity->queued = false;
++	memset(entity->job, 0, sizeof(entity->job));
++	memset(&entity->flow, 0, sizeof(entity->flow));
++	entity->flow.vtime = virtual_clock;
++	entity->flow.lat_cri = 1;
++}
++
++void rgx_flow_sched_add(struct rgx_flow_sched_entity *entity, u32 priority,
 +			RGX_SERVER_COMMON_CONTEXT *geom,
 +			RGX_SERVER_COMMON_CONTEXT *frag,
 +			RGX_SERVER_COMMON_CONTEXT *compute)
 +{
 +	memset(entity, 0, sizeof(*entity));
-+	entity->contexts[RGX_FAIR_SCHED_GEOM] = geom;
-+	entity->contexts[RGX_FAIR_SCHED_3D] = frag;
-+	entity->contexts[RGX_FAIR_SCHED_CDM] = compute;
-+	entity->requested = priority;
-+	entity->priority = priority;
-+	ewma_rgx_fair_sched_avgtime_init(&entity->avg_job_us);
++	entity->contexts[RGX_FLOW_SCHED_GEOM] = geom;
++	entity->contexts[RGX_FLOW_SCHED_3D] = frag;
++	entity->contexts[RGX_FLOW_SCHED_CDM] = compute;
 +
 +	spin_lock(&lock);
++	reset_entity(entity, priority);
 +	list_add_tail(&entity->list, &entities);
 +	spin_unlock(&lock);
 +}
 +
-+void rgx_fair_sched_remove(struct rgx_fair_sched_entity *entity)
++void rgx_flow_sched_remove(struct rgx_flow_sched_entity *entity)
 +{
 +	int i;
 +
 +	spin_lock(&lock);
 +	list_del_init(&entity->list);
-+	for (i = 0; i < RGX_FAIR_SCHED_ENGINES; i++)
++	for (i = 0; i < RGX_FLOW_SCHED_ENGINES; i++)
 +		if (running[i].entity == entity)
 +			running[i].entity = NULL;
 +	spin_unlock(&lock);
 +}
 +
-+u32 rgx_fair_sched_set_priority(struct rgx_fair_sched_entity *entity,
++u32 rgx_flow_sched_set_priority(struct rgx_flow_sched_entity *entity,
 +				u32 priority)
 +{
 +	spin_lock(&lock);
-+	if (entity->requested != priority) {
-+		entity->requested = priority;
-+		entity->priority = priority;
-+		entity->queued = false;
-+		entity->vruntime = 0;
-+	}
++	if (entity->requested != priority)
++		reset_entity(entity, priority);
 +	priority = entity->priority;
 +	spin_unlock(&lock);
 +
 +	return priority;
 +}
 +
-+u32 rgx_fair_sched_submit(struct rgx_fair_sched_entity *entity)
++u32 rgx_flow_sched_submit(struct rgx_flow_sched_entity *entity)
 +{
++	struct sched_flow_entity *flow = &entity->flow;
 +	u32 priority;
 +
 +	spin_lock(&lock);
 +	if (entity->requested == PRIORITY_MEDIUM) {
-+		remove_idle_entities();
-+		if (entity->queued)
-+			update_vruntime(entity);
-+		else
-+			restore_vruntime(entity);
-+
-+		/*
-+		 * The priority makes no difference to an entity that is alone,
-+		 * so it keeps the one it has. That way it is not in front again
-+		 * whenever an entity that draws now and then has a pause.
-+		 */
-+		if (first_entity(entity))
-+			entity->priority = entity_is_eligible(entity) ?
-+					   PRIORITY_MEDIUM : PRIORITY_LOW;
++		put_idle_entities_to_sleep();
++		unfreeze_clock();
++		if (!entity->queued) {
++			flow_restart_burst(flow);
++			entity->queued = true;
++		}
++		flow->vtime = clamp_vtime(flow->vtime);
++		flow->lat_cri = flow_calc_lat_cri(flow, FLOW_WEIGHT_DFLT, false);
++		note_score(flow->lat_cri, ktime_get_ns());
++		entity->priority = choose_priority(entity);
 +	}
 +	priority = entity->priority;
 +	spin_unlock(&lock);
@@ -353,10 +460,10 @@ Changed by Galih Tama in December 2026.
 +	return priority;
 +}
 +
-+static struct rgx_fair_sched_entity *
-+find_entity(enum rgx_fair_sched_engine engine, u32 address)
++static struct rgx_flow_sched_entity *
++find_entity(enum rgx_flow_sched_engine engine, u32 address)
 +{
-+	struct rgx_fair_sched_entity *entity;
++	struct rgx_flow_sched_entity *entity;
 +
 +	list_for_each_entry(entity, &entities, list)
 +		if (entity->contexts[engine] &&
@@ -368,49 +475,49 @@ Changed by Galih Tama in December 2026.
 +}
 +
 +/* The engine stopped working on a job, which may be interrupted or finished. */
-+static void stop_running(enum rgx_fair_sched_engine engine, u64 now)
++static void stop_running(enum rgx_flow_sched_engine engine, u64 now)
 +{
-+	struct rgx_fair_sched_entity *entity = running[engine].entity;
++	struct rgx_flow_sched_entity *entity = running[engine].entity;
 +
 +	if (entity && now > running[engine].start) {
-+		entity->runtime += now - running[engine].start;
-+		entity->job[engine].duration += now - running[engine].start;
++		const u64 vtime = entity->flow.vtime;
++
++		flow_charge_run(&entity->flow, FLOW_WEIGHT_DFLT,
++				flow_work_on(running[engine].capacity,
++					     now - running[engine].start));
++		if (!flow_long_burst(entity->flow.burst))
++			advance_clock(entity->flow.vtime);
++		entity->job[engine].cost += entity->flow.vtime - vtime;
++		entity->stopped = now;
 +	}
 +	running[engine].entity = NULL;
 +}
 +
-+static void start_running(enum rgx_fair_sched_engine engine, u32 address,
-+			  u32 job, u64 now)
++static void start_running(enum rgx_flow_sched_engine engine, u32 address,
++			  u32 job, u32 speed, u64 now)
 +{
-+	struct rgx_fair_sched_entity *entity = find_entity(engine, address);
++	struct rgx_flow_sched_entity *entity = find_entity(engine, address);
 +
 +	stop_running(engine, now);
-+	if (!entity)
++	if (!entity || entity->requested != PRIORITY_MEDIUM)
 +		return;
 +
 +	if (entity->job[engine].ref != job) {
-+		u64 us = entity->job[engine].duration / NSEC_PER_USEC;
-+
-+		if (us) {
-+			ewma_rgx_fair_sched_avgtime_add(&entity->avg_job_us, us);
-+			ewma_rgx_fair_sched_avgtime_add(&avg_job_us, us);
-+		}
 +		entity->job[engine].ref = job;
-+		entity->job[engine].duration = 0;
++		entity->job[engine].last_cost = entity->job[engine].cost;
++		entity->job[engine].cost = 0;
 +	}
++	top_speed = max(top_speed, speed);
 +	running[engine].entity = entity;
 +	running[engine].start = now;
++	running[engine].capacity = speed ? flow_scale_capacity(speed, top_speed) :
++					   SCHED_CAPACITY_SCALE;
 +}
 +
-+static u64 event_time(PVRSRV_RGXDEV_INFO *dev_info,
-+		      const RGX_HWPERF_V2_PACKET_HDR *packet,
-+		      const RGX_HWPERF_HW_DATA *data)
++static u64 event_time(const RGXFWIF_TIME_CORR *corr, u64 timestamp)
 +{
-+	const RGXFWIF_TIME_CORR *corr = &dev_info->psRGXFWIfGpuUtilFWCb->sTimeCorr[
-+		RGXFWIF_TIME_CORR_CURR_INDEX(data->ui32TimeCorrIndex)];
-+
 +	return corr->ui64OSTimeStamp +
-+	       RGXFWIF_GET_DELTA_OSTIME_NS(packet->ui64Timestamp - corr->ui64CRTimeStamp,
++	       RGXFWIF_GET_DELTA_OSTIME_NS(timestamp - corr->ui64CRTimeStamp,
 +					   corr->ui64CRDeltaToOSDeltaKNs);
 +}
 +
@@ -419,8 +526,10 @@ Changed by Galih Tama in December 2026.
 +{
 +	const RGX_HWPERF_HW_DATA *data =
 +		(const void *)RGX_HWPERF_GET_PACKET_DATA_BYTES(packet);
-+	enum rgx_fair_sched_engine engine;
++	const RGXFWIF_TIME_CORR *corr;
++	enum rgx_flow_sched_engine engine;
 +	bool start = false;
++	u64 now;
 +
 +	switch (RGX_HWPERF_GET_TYPE(packet)) {
 +	case RGX_HWPERF_HW_TAKICK:
@@ -429,7 +538,7 @@ Changed by Galih Tama in December 2026.
 +		/* fall through */
 +	case RGX_HWPERF_HW_TAFINISHED:
 +	case RGX_HWPERF_HW_PMOOM_TAPAUSE:
-+		engine = RGX_FAIR_SCHED_GEOM;
++		engine = RGX_FLOW_SCHED_GEOM;
 +		break;
 +	case RGX_HWPERF_HW_3DKICK:
 +	case RGX_HWPERF_HW_3DTQKICK:
@@ -439,13 +548,13 @@ Changed by Galih Tama in December 2026.
 +	case RGX_HWPERF_HW_3DFINISHED:
 +	case RGX_HWPERF_HW_3DTQFINISHED:
 +	case RGX_HWPERF_HW_3DSPMFINISHED:
-+		engine = RGX_FAIR_SCHED_3D;
++		engine = RGX_FLOW_SCHED_3D;
 +		break;
 +	case RGX_HWPERF_HW_CDMKICK:
 +		start = true;
 +		/* fall through */
 +	case RGX_HWPERF_HW_CDMFINISHED:
-+		engine = RGX_FAIR_SCHED_CDM;
++		engine = RGX_FLOW_SCHED_CDM;
 +		break;
 +	default:
 +		return;
@@ -455,11 +564,14 @@ Changed by Galih Tama in December 2026.
 +	    offsetof(RGX_HWPERF_HW_DATA, aui32CountBlksStream))
 +		return;
 +
++	corr = &dev_info->psRGXFWIfGpuUtilFWCb->sTimeCorr[
++		RGXFWIF_TIME_CORR_CURR_INDEX(data->ui32TimeCorrIndex)];
++	now = event_time(corr, packet->ui64Timestamp);
 +	if (start)
 +		start_running(engine, data->ui32DMContext, data->ui32IntJobRef,
-+			      event_time(dev_info, packet, data));
++			      corr->ui32CoreClockSpeed, now);
 +	else
-+		stop_running(engine, event_time(dev_info, packet, data));
++		stop_running(engine, now);
 +}
 +
 +/*
@@ -476,14 +588,14 @@ Changed by Galih Tama in December 2026.
 +
 +	/* After lost events it is unknown what the engines are doing. */
 +	if (packet->ui32Ordinal != last_ordinal + 1)
-+		for (i = 0; i < RGX_FAIR_SCHED_ENGINES; i++)
++		for (i = 0; i < RGX_FLOW_SCHED_ENGINES; i++)
 +			running[i].entity = NULL;
 +	last_ordinal = packet->ui32Ordinal;
 +
 +	return true;
 +}
 +
-+void rgx_fair_sched_account(PVRSRV_RGXDEV_INFO *dev_info, const void *buffer,
++void rgx_flow_sched_account(PVRSRV_RGXDEV_INFO *dev_info, const void *buffer,
 +			    u32 size)
 +{
 +	u32 offset = 0;
@@ -502,21 +614,21 @@ Changed by Galih Tama in December 2026.
 +	}
 +	spin_unlock(&lock);
 +}
---- a/drivers/gpu/mediatek/gpu_rgx/m1.13ED5776728/services/server/devices/rogue/rgxfairsched.h
-+++ b/drivers/gpu/mediatek/gpu_rgx/m1.13ED5776728/services/server/devices/rogue/rgxfairsched.h
-@@ -0,0 +1,74 @@
-+/* SPDX-License-Identifier: MIT OR GPL-2.0 *
-+ * Copyright (c) 2026 Galih Tama
-+ */
+--- a/drivers/gpu/mediatek/gpu_rgx/m1.13ED5776728/services/server/devices/rogue/rgxflowsched.h
++++ b/drivers/gpu/mediatek/gpu_rgx/m1.13ED5776728/services/server/devices/rogue/rgxflowsched.h
+@@ -0,0 +1,71 @@
++/* SPDX-License-Identifier: GPL-2.0 */
 +/*
-+ * Fair scheduling of the contexts that share the graphics chip, after the fair
-+ * policy of the Linux DRM scheduler (drivers/gpu/drm/scheduler/sched_rq.c).
++ * Scheduling of the contexts that share the graphics chip, after flow, the CPU
++ * scheduler of this kernel.
++ *
++ * Copyright (c) 2026 Galih Tama <galpt@v.recipes>
 + */
-+#ifndef RGXFAIRSCHED_H
-+#define RGXFAIRSCHED_H
++#ifndef RGXFLOWSCHED_H
++#define RGXFLOWSCHED_H
 +
-+#include <linux/average.h>
 +#include <linux/list.h>
++#include <linux/sched.h>
 +#include <linux/types.h>
 +
 +#include "img_types.h"
@@ -525,67 +637,64 @@ Changed by Galih Tama in December 2026.
 +#include "rgx_hwperf.h"
 +
 +/* Events of the firmware that tell when a job starts and stops running */
-+#define RGX_FAIR_SCHED_EVENTS	RGX_HWPERF_EVENT_MASK_HW_KICKFINISH
++#define RGX_FLOW_SCHED_EVENTS	RGX_HWPERF_EVENT_MASK_HW_KICKFINISH
 +
 +/* The parts of the chip that work on one job each at the same time */
-+enum rgx_fair_sched_engine {
-+	RGX_FAIR_SCHED_GEOM,
-+	RGX_FAIR_SCHED_3D,
-+	RGX_FAIR_SCHED_CDM,
-+	RGX_FAIR_SCHED_ENGINES
++enum rgx_flow_sched_engine {
++	RGX_FLOW_SCHED_GEOM,
++	RGX_FLOW_SCHED_3D,
++	RGX_FLOW_SCHED_CDM,
++	RGX_FLOW_SCHED_ENGINES
 +};
 +
-+DECLARE_EWMA(rgx_fair_sched_avgtime, 6, 4)
-+
 +/*
-+ * One render or compute context. The fields belong to rgxfairsched.c and are
++ * One render or compute context. The fields belong to rgxflowsched.c and are
 + * protected by its lock.
 + */
-+struct rgx_fair_sched_entity {
++struct rgx_flow_sched_entity {
 +	struct list_head list;
-+	RGX_SERVER_COMMON_CONTEXT *contexts[RGX_FAIR_SCHED_ENGINES];
++	RGX_SERVER_COMMON_CONTEXT *contexts[RGX_FLOW_SCHED_ENGINES];
 +	u32 requested;		/* priority that the program asked for */
 +	u32 priority;		/* priority that the scheduler chose */
-+	bool queued;
-+	s64 vruntime;
-+	u64 runtime;
-+	u64 prev_runtime;
++	bool queued;		/* had jobs when it was last looked at */
++	u64 stopped;		/* when the chip last stopped working for it */
 +	struct {
 +		u32 ref;
-+		u64 duration;
-+	} job[RGX_FAIR_SCHED_ENGINES];
-+	struct ewma_rgx_fair_sched_avgtime avg_job_us;
++		u64 cost;	/* virtual time charged for the job */
++		u64 last_cost;	/* and for the one before */
++	} job[RGX_FLOW_SCHED_ENGINES];
++	struct sched_flow_entity flow;
 +};
 +
 +/*
 + * Contexts that an entity does not have are NULL. An entity has to be removed
 + * before its contexts are freed; removing it again does nothing.
 + */
-+void rgx_fair_sched_add(struct rgx_fair_sched_entity *entity, u32 priority,
++void rgx_flow_sched_add(struct rgx_flow_sched_entity *entity, u32 priority,
 +			RGX_SERVER_COMMON_CONTEXT *geom,
 +			RGX_SERVER_COMMON_CONTEXT *frag,
 +			RGX_SERVER_COMMON_CONTEXT *compute);
-+void rgx_fair_sched_remove(struct rgx_fair_sched_entity *entity);
++void rgx_flow_sched_remove(struct rgx_flow_sched_entity *entity);
 +
 +/* The program asked for another priority; returns the one to use for now. */
-+u32 rgx_fair_sched_set_priority(struct rgx_fair_sched_entity *entity,
++u32 rgx_flow_sched_set_priority(struct rgx_flow_sched_entity *entity,
 +				u32 priority);
 +
 +/* The entity is about to submit a job; returns the priority to run it at. */
-+u32 rgx_fair_sched_submit(struct rgx_fair_sched_entity *entity);
++u32 rgx_flow_sched_submit(struct rgx_flow_sched_entity *entity);
 +
 +/* Account the events in a buffer that the firmware wrote. */
-+void rgx_fair_sched_account(PVRSRV_RGXDEV_INFO *dev_info, const void *buffer,
++void rgx_flow_sched_account(PVRSRV_RGXDEV_INFO *dev_info, const void *buffer,
 +			    u32 size);
 +
-+#endif /* RGXFAIRSCHED_H */
++#endif /* RGXFLOWSCHED_H */
 --- a/drivers/gpu/mediatek/gpu_rgx/m1.13ED5776728/services/server/devices/rogue/rgxfwutils.c
 +++ b/drivers/gpu/mediatek/gpu_rgx/m1.13ED5776728/services/server/devices/rogue/rgxfwutils.c
 @@ -73,6 +73,7 @@
  #include "pvrsrv.h"
  #include "rgxdebug.h"
  #include "rgxhwperf.h"
-+#include "rgxfairsched.h"
++#include "rgxflowsched.h"
  #include "rgxccb.h"
  #include "rgxcompute.h"
  #include "rgxtransfer.h"
@@ -593,7 +702,7 @@ Changed by Galih Tama in December 2026.
  		 * pvr/apphint/EnableFTraceGPU was enabled. */
  		psFwSysInitScratch->ui64HWPerfFilter = psDevInfo->ui64HWPerfFilter;
  	}
-+	psFwSysInitScratch->ui64HWPerfFilter |= RGX_FAIR_SCHED_EVENTS;
++	psFwSysInitScratch->ui64HWPerfFilter |= RGX_FLOW_SCHED_EVENTS;
  
 -#if !defined(PDUMP)
 -	/* Allocate if HWPerf filter has already been set. This is possible either
@@ -618,7 +727,7 @@ Changed by Galih Tama in December 2026.
  #include "tlstream.h"
  
  #include "rgxhwperf.h"
-+#include "rgxfairsched.h"
++#include "rgxflowsched.h"
  #include "rgxapi_km.h"
  #include "rgxfwutils.h"
  #include "rgxtimecorr.h"
@@ -626,7 +735,7 @@ Changed by Galih Tama in December 2026.
  
  	PVR_DPF_ENTERED;
  
-+	rgx_fair_sched_account(psDeviceInfo, pbFwBuffer, ui32BytesExp);
++	rgx_flow_sched_account(psDeviceInfo, pbFwBuffer, ui32BytesExp);
 +
 +	/* Drop the events if nobody but the scheduler takes them */
 +	if (psDeviceInfo->ui64HWPerfFilter == RGX_HWPERF_EVENT_MASK_NONE ||
@@ -673,7 +782,7 @@ Changed by Galih Tama in December 2026.
 -	sKccbCmd.uCmdData.sHWPerfCtrl.eOpCode = bToggle ? RGXFWIF_HWPERF_CTRL_TOGGLE : RGXFWIF_HWPERF_CTRL_SET;
 -	sKccbCmd.uCmdData.sHWPerfCtrl.ui64Mask = ui64Mask;
 +	sKccbCmd.uCmdData.sHWPerfCtrl.eOpCode = RGXFWIF_HWPERF_CTRL_SET;
-+	sKccbCmd.uCmdData.sHWPerfCtrl.ui64Mask = ui64Filter | RGX_FAIR_SCHED_EVENTS;
++	sKccbCmd.uCmdData.sHWPerfCtrl.ui64Mask = ui64Filter | RGX_FLOW_SCHED_EVENTS;
  
  	/* Ask the FW to carry out the HWPerf configuration command */
  	eError = RGXScheduleCommandAndGetKCCBSlot(psDevice,
@@ -693,7 +802,7 @@ Changed by Galih Tama in December 2026.
  #include "rgx_memallocflags.h"
  #include "rgxccb.h"
  #include "rgxhwperf.h"
-+#include "rgxfairsched.h"
++#include "rgxflowsched.h"
  #include "ospvr_gputrace.h"
  #include "rgxsyncutils.h"
  #include "htbuffer.h"
@@ -701,7 +810,7 @@ Changed by Galih Tama in December 2026.
  #define RC_CLEANUP_TA_COMPLETE		(1 << 0)
  #define RC_CLEANUP_3D_COMPLETE		(1 << 1)
  	DLLIST_NODE					sListNode;
-+	struct rgx_fair_sched_entity		sFairSched;
++	struct rgx_flow_sched_entity		sFlowSched;
  	SYNC_ADDR_LIST				sSyncAddrListTAFence;
  	SYNC_ADDR_LIST				sSyncAddrListTAUpdate;
  	SYNC_ADDR_LIST				sSyncAddrList3DFence;
@@ -709,7 +818,7 @@ Changed by Galih Tama in December 2026.
  		OSWRLockReleaseWrite(psDevInfo->hRenderCtxListLock);
  	}
  
-+	rgx_fair_sched_add(&psRenderContext->sFairSched,
++	rgx_flow_sched_add(&psRenderContext->sFlowSched,
 +			ui32Priority,
 +			psRenderContext->sTAData.psServerCommonContext,
 +			psRenderContext->s3DData.psServerCommonContext,
@@ -722,7 +831,7 @@ Changed by Galih Tama in December 2026.
  	dllist_remove_node(&(psRenderContext->sListNode));
  	OSWRLockReleaseWrite(psDevInfo->hRenderCtxListLock);
  
-+	rgx_fair_sched_remove(&psRenderContext->sFairSched);
++	rgx_flow_sched_remove(&psRenderContext->sFlowSched);
 +
  #if defined(SUPPORT_BUFFER_SYNC)
  	pvr_buffer_sync_context_destroy(psRenderContext->psBufferSyncContext);
@@ -783,7 +892,7 @@ Changed by Galih Tama in December 2026.
  
 +	/* The job runs at the old priority if the new one cannot be set */
 +	(void) _SetRenderContextPriority(psRenderContext,
-+			rgx_fair_sched_submit(&psRenderContext->sFairSched));
++			rgx_flow_sched_submit(&psRenderContext->sFlowSched));
 +
  	ui32TAFenceCount = ui32ClientTAFenceCount;
  	ui323DFenceCount = ui32Client3DFenceCount;
@@ -832,7 +941,7 @@ Changed by Galih Tama in December 2026.
 -	}
 -
 +	eError = _SetRenderContextPriority(psRenderContext,
-+			rgx_fair_sched_set_priority(&psRenderContext->sFairSched, ui32Priority));
++			rgx_flow_sched_set_priority(&psRenderContext->sFlowSched, ui32Priority));
  	OSLockRelease(psRenderContext->hLock);
 -	return PVRSRV_OK;
  

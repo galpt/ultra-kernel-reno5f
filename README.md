@@ -3,7 +3,7 @@
 | **English** | [Bahasa Indonesia](README_id_ID.md) | [简体中文](README_zh_CN.md) |
 |---|---|---|
 
-**ultra-kernel-reno5f** is a set of patches for the kernel of one phone, the OPPO Reno5 F (CPH2217), that aims to keep it responsive under load. It is based on [flow-cpusched-reno5f](https://github.com/galpt/flow-cpusched-reno5f), which changes the CPU scheduler, and also changes how the Linux 4.19.191 kernel of the phone shares the network, the storage, and the graphics chip.
+**ultra-kernel-reno5f** is a set of patches for the kernel of one phone, the OPPO Reno5 F (CPH2217), that aims to keep it responsive under load. It is based on [flow-cpusched-reno5f](https://github.com/galpt/flow-cpusched-reno5f), which changes the CPU scheduler, and also changes how the Linux 4.19.191 kernel of the phone shares the network, the storage, and the graphics chip, and how it frees memory.
 
 | Part | OPPO's kernel | This kernel |
 |---|---|---|
@@ -11,18 +11,20 @@
 | TCP congestion control | BIC | BBR v3 |
 | Network queues | Plain queue | CAKE, limited to 200 Mbit/s in each direction |
 | Storage | CFQ | Kyber |
-| Graphics chip | Programs take turns by job | Programs share the time of the chip |
+| Memory | Two lists of pages, active and inactive | Multi-gen LRU |
+| Graphics chip | Programs take turns by job | flow, with the same formulas as for the CPU |
 
 Everything is compiled into the kernel and active from the moment the phone powers on, with no program to load and no service to start.
 
 > [!NOTE]
-> This kernel runs on **one phone**, and was first started in its current form on December 28, 2026. What was tested is described in [Verification](#verification). The build produces a bare kernel image, not a file that can be flashed, and nothing here should be taken as instructions for flashing a phone.
+> This kernel runs on **one phone**, and was first started in its current form on December 29, 2026. What was tested is described in [Verification](#verification). The build produces a bare kernel image, not a file that can be flashed, and nothing here should be taken as instructions for flashing a phone.
 
 ## Contents
 
 - [Comparison with OPPO's kernel](#comparison-with-oppos-kernel)
   - [Network](#network)
   - [Storage](#storage)
+  - [Memory](#memory)
   - [Graphics](#graphics)
 - [Hardware](#hardware)
   - [Verification](#verification)
@@ -33,7 +35,8 @@ Everything is compiled into the kernel and active from the moment the phone powe
   - [BBR v3](#bbr-v3)
   - [CAKE](#cake)
   - [Kyber](#kyber)
-  - [Fair sharing of the graphics chip](#fair-sharing-of-the-graphics-chip)
+  - [Multi-gen LRU](#multi-gen-lru)
+  - [Flow for the graphics chip](#flow-for-the-graphics-chip)
 - [Building from source](#building-from-source)
   - [Patches](#patches)
   - [Sources](#sources)
@@ -44,7 +47,7 @@ Everything is compiled into the kernel and active from the moment the phone powe
 
 ## Comparison with OPPO's kernel
 
-The figures in this section were measured on the phone as each part was added. The kernel that they are compared with already had the flow scheduler, and handled the measured part like OPPO's kernel. The storage and graphics tests ran once for each kernel, so small differences mean little. The CPU scheduler is compared in the [README of flow-cpusched-reno5f](https://github.com/galpt/flow-cpusched-reno5f#comparison-with-the-default-cpu-scheduler).
+Except where noted, the figures in this section were measured on the phone as each part was added. The kernel that they are compared with already had the flow scheduler, and handled the measured part like OPPO's kernel. The storage tests ran once for each kernel, and the graphics tests once before and three times with this kernel, so small differences mean little. The CPU scheduler is compared in the [README of flow-cpusched-reno5f](https://github.com/galpt/flow-cpusched-reno5f#comparison-with-the-default-cpu-scheduler).
 
 ### Network
 
@@ -71,17 +74,31 @@ Small files were read and written while a large file was being written in the ba
 
 The older *deadline* scheduler was measured as well and came close to Kyber, with 16–24 ms, 27–28 ms, 18–21 ms and 289–299 MB/s. While the storage was idle, there was little difference between the three.
 
+### Memory
+
+This comparison was made in the emulator QEMU, with 1.2 GB of memory. Eight programs that together needed more than that were brought to the front in turn, while a large file was being read in the background.
+
+| | Two lists | Multi-gen LRU |
+|---|---|---|
+| Time until a program was back, 90th percentile | 644–719 ms | 12–15 ms |
+| Times that programs had to free memory themselves | about 7,000 | about 90 |
+| CPU time of the kernel thread that frees memory | 148–158 s | 65–67 s |
+
+The longest wait was about 1.2–1.5 seconds with both. Without the file in the background, the 90th percentile was 1,745 ms and 882 ms.
+
+On the phone, 14 apps were opened in turn with the multi-gen LRU switched off and on. All of them were still open when they were returned to, and there was no clear difference in speed. The benefit is therefore likely to be limited to times when memory is short.
+
 ### Graphics
 
 A light program drew 60 frames per second next to programs that kept the graphics chip busy. The table shows the median time that it waited for a frame, and how many of its frames were late.
 
 | Next to | Before | This kernel |
 |---|---|---|
-| A load like a game, 12 ms per frame | 29 ms, 100% late | 5 ms, none late |
-| Very heavy drawing, 100 ms per frame | 169 ms, 95% late | 6 ms, 0.6% late |
-| Three busy programs | 155 ms, 100% late | 5 ms, 11% late |
+| A load like a game, 12 ms per frame | 29 ms, 100% late | 5 ms, 0.6% late |
+| Very heavy drawing, 100 ms per frame | 169 ms, 95% late | 6 ms, 0–0.6% late |
+| Three busy programs | 155 ms, 100% late | 5 ms, 0–1.8% late |
 
-A program with 5 ms frames and one with 50 ms frames, both drawing without a pause, received about 10% and 92% of the chip before, and receive about 44% and 55% now. The load like a game fell from 67 to 58 frames per second next to the light program, which is the cost of sharing.
+A program with 5 ms frames and one with 50 ms frames, both drawing without a pause, received about 10% and 92% of the chip before, and receive about 42% and 54% now. The load like a game fell from 67 to 58 frames per second next to the light program, which is the cost of sharing.
 
 The effect in ordinary use is likely to be smaller. In a recording of it, Android attributed 22 of 216 missed updates of the screen to the graphics chip.
 
@@ -97,8 +114,9 @@ The following was checked on a computer, for the most part in the emulator QEMU 
 
 - BBR v3 went through all of its phases, and CAKE was set up again correctly through 300 changes of the network under load, with the security policy of the phone enforced.
 - Files on emulated UFS storage were read back correctly while it went to sleep, was suspended and was reset, and while the I/O scheduler was switched.
-- The lock checker of the kernel found no problem in the new network and storage code.
-- The code that shares the graphics chip was run against a simulation of the chip, since the emulator has none.
+- The lock checker of the kernel found no problem in the new network, storage and memory code.
+- Programs that together needed more memory than there was found their data unchanged after it had been compressed and read back, while the multi-gen LRU was switched off and on.
+- The code that schedules the graphics chip was run against a simulation of the chip, since the emulator has none.
 - The 12 driver modules in OPPO's firmware `CPH2217_11_F.72`, among them those for Wi-Fi, Bluetooth, GPS and FM radio, expect the same symbol versions that the kernel has.
 
 The kernel was then started on a CPH2217 with the build `CPH2217_11_F.72`, and the following was checked on the phone.
@@ -106,7 +124,9 @@ The kernel was then started on a CPH2217 with the build `CPH2217_11_F.72`, and t
 - Android starts completely, flow and BBR are on, and CAKE is active on Wi-Fi and on mobile data.
 - Wi-Fi works, both SIM cards are registered on LTE, and the same driver modules are loaded as with OPPO's kernel.
 - With Kyber, 16 files of 32 MB were written and read back from the storage without an error.
+- The multi-gen LRU was switched off and on while apps were opened.
 - The graphics chip reported the start and the end of every job, and no event was lost.
+- Games and videos ran without a crash or stuttering sound.
 - No crash and no error of the storage or the graphics chip was logged.
 
 The battery life, the temperature over a longer time, and the stability over days have not been tested. The other functions of the phone were tested with flow-cpusched-reno5f, as listed in [its README](https://github.com/galpt/flow-cpusched-reno5f#verification), and not all of them again with this kernel.
@@ -133,8 +153,16 @@ Android only lets a root shell use the settings below. They last until the phone
 | `/proc/sys/kernel/sched_flow` | 1 for flow, and 0 for the default CPU scheduler |
 | `/sys/module/autoshape/parameters/rate_mbit` | Limit of CAKE in Mbit/s for each direction, and 0 for no shaping. It is used the next time that the phone joins a network. |
 | `/sys/block/<device>/queue/scheduler` | I/O scheduler of a storage device |
+| `/sys/kernel/mm/lru_gen/enabled` | 7 for the multi-gen LRU, and 0 for the two lists |
 
-The limit of CAKE can also be set on the kernel command line, as `autoshape.rate_mbit`. The sharing of the graphics chip has no setting. The statistics of flow are explained in the [README of flow-cpusched-reno5f](https://github.com/galpt/flow-cpusched-reno5f#statistics).
+The limit of CAKE can also be set on the kernel command line, as `autoshape.rate_mbit`. The scheduling of the graphics chip has no setting. The statistics of flow are explained in the [README of flow-cpusched-reno5f](https://github.com/galpt/flow-cpusched-reno5f#statistics).
+
+Android has its own setting for the multi-gen LRU, which works without root access and is kept after a restart:
+
+```sh
+adb shell device_config put mglru_native lru_gen_config none   # off
+adb shell device_config put mglru_native lru_gen_config all    # on
+```
 
 ## Design
 
@@ -169,11 +197,25 @@ Kyber limits how many requests wait in the storage at once, so that reads are no
 
 Three patches bring the missing parts from later versions of Linux, which are power management for blk-mq, the version of Kyber that works with percentiles, and a safer way to finish requests. A fourth switches the UFS driver over. Storage that does not use blk-mq gets the deadline scheduler in place of CFQ.
 
-### Fair sharing of the graphics chip
+### Multi-gen LRU
+
+When memory runs short, the kernel has to choose which pages to drop or to compress. OPPO's kernel keeps an active and an inactive list for this. The [multi-gen LRU](https://docs.kernel.org/admin-guide/mm/multigen_lru.html) sorts pages into several generations by when they were last used, and finds out about their use by reading the page tables, which costs less CPU time.
+
+The code was written for later versions of Linux, and comes from a [port to Linux 4.19](https://github.com/LrkSeraph/xiaomi_pipa_sm8250_kernel) that remains compatible with closed driver modules. Several errors in it were fixed for this kernel, which are listed in the patch.
+
+A separate patch fixes an error of Linux 4.19 with compressed memory. The compressed copy of a page was freed as soon as it had been read once, so a second program that read the same page at that moment could receive zeros instead of its data.
+
+### Flow for the graphics chip
 
 The PowerVR graphics chip is scheduled by its own firmware, which is closed. Programs with the same priority take turns by job, so a program with long jobs receives most of the time. The firmware does interrupt a job for one with a higher priority, and it can report when each job starts and ends.
 
-The driver uses both. It keeps an account of the time that each program had on the chip, and gives low priority to those that had more than the average. The accounting follows the fair policy of the [DRM scheduler](https://blogs.igalia.com/tursulin/fair-er-drm-gpu-scheduler/) in Linux 7.4, which compares with the least time instead of the average. The average was chosen because the chip only leaves two levels to work with, and three busy programs were shared unevenly in the simulation otherwise. Programs that ask for high or low priority themselves are left alone.
+The driver uses both. It measures how long the jobs of each program run on the chip, and the formulas of flow turn this into a latency criticality and a deadline, as they do for tasks on a CPU. The chip has three priorities to express the result:
+
+- High priority goes to programs that need the chip often, but only briefly. All of them together may take up to 10 ms, so that they do not hold up the interface of the system.
+- Low priority goes to programs whose deadline is later than the average of the others.
+- Medium priority goes to the rest.
+
+Programs that ask for high or low priority themselves are left alone.
 
 ## Building from source
 
@@ -211,7 +253,10 @@ Each patch begins with a description of what it changes and where its code comes
 | `0011` | Deadline scheduler for storage without blk-mq | This project |
 | `0012`–`0014` | Power management for blk-mq, newer Kyber, and safer completion of requests | Linux |
 | `0015` | blk-mq and Kyber for UFS storage | This project |
-| `0016` | Fair sharing of the graphics chip | This project, after the DRM scheduler of Linux |
+| `0016` | Flow for the graphics chip | This project |
+| `0017` | Correct data when compressed memory is read twice at once | Linux |
+| `0018` | Safer locking while a CPU starts | This project |
+| `0019` | Multi-gen LRU | Linux, in a [port to Linux 4.19](https://github.com/LrkSeraph/xiaomi_pipa_sm8250_kernel), with fixes by this project |
 | `vendor/0001`, `vendor/0002` | Charging voltage and touch panel, as in OPPO's kernel | flow-cpusched-reno5f |
 
 The patches from flow-cpusched-reno5f are explained in its README, under [Driver modules](https://github.com/galpt/flow-cpusched-reno5f#driver-modules), [Charging and touch panel](https://github.com/galpt/flow-cpusched-reno5f#charging-and-touch-panel), and [Graphics driver](https://github.com/galpt/flow-cpusched-reno5f#graphics-driver).
@@ -235,7 +280,8 @@ The workflow also attaches `ultra-kernel-reno5f-source.tar.xz`, which `source-ar
 - The kernel has only been started on a single phone.
 - A connection that is faster than 200 Mbit/s is slowed down to this limit. The option `conservative` counts more bytes for each packet than are sent, so about 85% of the limit is left for data. On a slower one, packets wait outside of the phone, for example in the router, where CAKE cannot sort them.
 - BBR v3 slows down when more than about 2% of the packets are lost, so uploads on a poor signal can be slower than with the first version of BBR.
-- When a heavy program starts to draw, others can wait for the graphics chip for 0.2–0.3 seconds once, because it only receives low priority from its next job on.
+- When a heavy program starts to draw, others can wait for the graphics chip for 0.1–0.2 seconds once, because it only receives low priority from its next job on.
+- Android closed slightly more idle apps in the background with the multi-gen LRU than without it. There were too few cases to tell whether this is more than chance.
 - The way in which OPPO favours the storage requests of certain apps was mostly written for the older request system, and may have less effect with Kyber.
 - The [limitations of flow-cpusched-reno5f](https://github.com/galpt/flow-cpusched-reno5f#limitations) that concern flow, charging and the touch panel apply here as well. Flow lets CPUs run at a higher frequency when idle, which can cost battery life and produce heat.
 
@@ -245,6 +291,7 @@ The workflow also attaches `ultra-kernel-reno5f-source.tar.xz`, which `source-ar
 - [BBR](https://github.com/google/bbr), the congestion control by Google
 - [CAKE](https://www.bufferbloat.net/projects/codel/wiki/Cake/) on the website of the Bufferbloat project
 - [Kyber](https://docs.kernel.org/block/kyber-iosched.html) in the Linux kernel documentation
+- [Multi-gen LRU](https://docs.kernel.org/admin-guide/mm/multigen_lru.html) in the Linux kernel documentation
 
 ## License
 

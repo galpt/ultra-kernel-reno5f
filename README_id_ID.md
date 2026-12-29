@@ -3,7 +3,7 @@
 | [English](README.md) | **Bahasa Indonesia** | [简体中文](README_zh_CN.md) |
 |---|---|---|
 
-**ultra-kernel-reno5f** adalah kumpulan *patch* untuk kernel satu ponsel, yaitu OPPO Reno5 F (CPH2217), yang bertujuan menjaga ponsel tetap responsif saat beban tinggi. Proyek ini didasarkan pada [flow-cpusched-reno5f](https://github.com/galpt/flow-cpusched-reno5f), yang mengubah penjadwal CPU, dan juga mengubah cara kernel Linux 4.19.191 ponsel ini membagi jaringan, penyimpanan, dan cip grafis.
+**ultra-kernel-reno5f** adalah kumpulan *patch* untuk kernel satu ponsel, yaitu OPPO Reno5 F (CPH2217), yang bertujuan menjaga ponsel tetap responsif saat beban tinggi. Proyek ini didasarkan pada [flow-cpusched-reno5f](https://github.com/galpt/flow-cpusched-reno5f), yang mengubah penjadwal CPU, dan juga mengubah cara kernel Linux 4.19.191 ponsel ini membagi jaringan, penyimpanan, dan cip grafis, serta caranya membebaskan memori.
 
 | Bagian | Kernel OPPO | Kernel ini |
 |---|---|---|
@@ -11,18 +11,20 @@
 | Kontrol kongesti TCP | BIC | BBR v3 |
 | Antrean jaringan | Antrean biasa | CAKE, dibatasi 200 Mbit/s untuk setiap arah |
 | Penyimpanan | CFQ | Kyber |
-| Cip grafis | Program bergiliran per pekerjaan | Program berbagi waktu cip |
+| Memori | Dua daftar halaman, aktif dan tidak aktif | Multi-gen LRU |
+| Cip grafis | Program bergiliran per pekerjaan | flow, dengan rumus yang sama seperti untuk CPU |
 
 Semuanya dikompilasi langsung ke dalam kernel dan sudah aktif sejak ponsel dinyalakan, tanpa program yang perlu dimuat dan tanpa layanan yang perlu dijalankan.
 
 > [!NOTE]
-> Kernel ini berjalan pada **satu ponsel**, dan bentuknya yang sekarang pertama kali dijalankan pada 28 Desember 2026. Hal-hal yang telah diuji dijelaskan dalam [Verifikasi](#verifikasi). Proses build menghasilkan image kernel saja, bukan berkas yang dapat di-*flash*, dan tidak ada bagian dari dokumen ini yang boleh dianggap sebagai petunjuk untuk melakukan *flash* pada ponsel.
+> Kernel ini berjalan pada **satu ponsel**, dan bentuknya yang sekarang pertama kali dijalankan pada 29 Desember 2026. Hal-hal yang telah diuji dijelaskan dalam [Verifikasi](#verifikasi). Proses build menghasilkan image kernel saja, bukan berkas yang dapat di-*flash*, dan tidak ada bagian dari dokumen ini yang boleh dianggap sebagai petunjuk untuk melakukan *flash* pada ponsel.
 
 ## Daftar isi
 
 - [Perbandingan dengan kernel OPPO](#perbandingan-dengan-kernel-oppo)
   - [Jaringan](#jaringan)
   - [Penyimpanan](#penyimpanan)
+  - [Memori](#memori)
   - [Grafis](#grafis)
 - [Perangkat keras](#perangkat-keras)
   - [Verifikasi](#verifikasi)
@@ -33,7 +35,8 @@ Semuanya dikompilasi langsung ke dalam kernel dan sudah aktif sejak ponsel dinya
   - [BBR v3](#bbr-v3)
   - [CAKE](#cake)
   - [Kyber](#kyber)
-  - [Pembagian cip grafis secara adil](#pembagian-cip-grafis-secara-adil)
+  - [Multi-gen LRU](#multi-gen-lru)
+  - [Flow untuk cip grafis](#flow-untuk-cip-grafis)
 - [Membangun dari kode sumber](#membangun-dari-kode-sumber)
   - [Patch](#patch)
   - [Sumber](#sumber)
@@ -44,7 +47,7 @@ Semuanya dikompilasi langsung ke dalam kernel dan sudah aktif sejak ponsel dinya
 
 ## Perbandingan dengan kernel OPPO
 
-Angka-angka dalam bagian ini diukur pada ponsel ketika setiap bagian ditambahkan. Kernel pembandingnya sudah memiliki penjadwal flow, dan menangani bagian yang diukur seperti kernel OPPO. Pengujian penyimpanan dan grafis dijalankan satu kali untuk setiap kernel, sehingga perbedaan kecil tidak banyak berarti. Penjadwal CPU dibandingkan dalam [README flow-cpusched-reno5f](https://github.com/galpt/flow-cpusched-reno5f/blob/main/README_id_ID.md#perbandingan-dengan-penjadwal-cpu-bawaan).
+Kecuali jika disebutkan lain, angka-angka dalam bagian ini diukur pada ponsel ketika setiap bagian ditambahkan. Kernel pembandingnya sudah memiliki penjadwal flow, dan menangani bagian yang diukur seperti kernel OPPO. Pengujian penyimpanan dijalankan satu kali untuk setiap kernel, dan pengujian grafis satu kali sebelumnya serta tiga kali dengan kernel ini, sehingga perbedaan kecil tidak banyak berarti. Penjadwal CPU dibandingkan dalam [README flow-cpusched-reno5f](https://github.com/galpt/flow-cpusched-reno5f/blob/main/README_id_ID.md#perbandingan-dengan-penjadwal-cpu-bawaan).
 
 ### Jaringan
 
@@ -71,17 +74,31 @@ Berkas-berkas kecil dibaca dan ditulis ketika sebuah berkas besar sedang ditulis
 
 Penjadwal *deadline* yang lebih lama juga diukur dan hasilnya mendekati Kyber, yaitu 16–24 ms, 27–28 ms, 18–21 ms, dan 289–299 MB/s. Ketika penyimpanan menganggur, hampir tidak ada perbedaan di antara ketiganya.
 
+### Memori
+
+Perbandingan ini dilakukan dalam emulator QEMU dengan memori 1,2 GB. Delapan program yang secara keseluruhan memerlukan lebih banyak memori daripada itu dibuka secara bergiliran, sementara sebuah berkas besar dibaca di latar belakang.
+
+| | Dua daftar | Multi-gen LRU |
+|---|---|---|
+| Waktu sampai program kembali, persentil ke-90 | 644–719 ms | 12–15 ms |
+| Berapa kali program harus membebaskan memori sendiri | sekitar 7.000 | sekitar 90 |
+| Waktu CPU *thread* kernel yang membebaskan memori | 148–158 s | 65–67 s |
+
+Waktu tunggu terlama sekitar 1,2–1,5 detik pada keduanya. Tanpa berkas di latar belakang, persentil ke-90 adalah 1.745 ms dan 882 ms.
+
+Pada ponsel, 14 aplikasi dibuka secara bergiliran dengan multi-gen LRU dimatikan dan dinyalakan. Semuanya masih terbuka ketika dibuka kembali, dan tidak ada perbedaan kecepatan yang jelas. Karena itu, manfaatnya kemungkinan terbatas pada saat memori hampir habis.
+
 ### Grafis
 
 Sebuah program ringan menggambar 60 bingkai per detik berdampingan dengan program yang membuat cip grafis sibuk. Tabel berikut menunjukkan median waktu tunggunya untuk satu bingkai, dan berapa banyak bingkainya yang terlambat.
 
 | Berdampingan dengan | Sebelumnya | Kernel ini |
 |---|---|---|
-| Beban seperti gim, 12 ms per bingkai | 29 ms, 100% terlambat | 5 ms, tidak ada yang terlambat |
-| Penggambaran sangat berat, 100 ms per bingkai | 169 ms, 95% terlambat | 6 ms, 0,6% terlambat |
-| Tiga program yang sibuk | 155 ms, 100% terlambat | 5 ms, 11% terlambat |
+| Beban seperti gim, 12 ms per bingkai | 29 ms, 100% terlambat | 5 ms, 0,6% terlambat |
+| Penggambaran sangat berat, 100 ms per bingkai | 169 ms, 95% terlambat | 6 ms, 0–0,6% terlambat |
+| Tiga program yang sibuk | 155 ms, 100% terlambat | 5 ms, 0–1,8% terlambat |
 
-Sebuah program dengan bingkai 5 ms dan sebuah program dengan bingkai 50 ms, yang keduanya menggambar tanpa jeda, sebelumnya memperoleh sekitar 10% dan 92% dari cip, dan kini memperoleh sekitar 44% dan 55%. Beban seperti gim turun dari 67 menjadi 58 bingkai per detik ketika berdampingan dengan program ringan, dan itulah harga dari pembagian tersebut.
+Sebuah program dengan bingkai 5 ms dan sebuah program dengan bingkai 50 ms, yang keduanya menggambar tanpa jeda, sebelumnya memperoleh sekitar 10% dan 92% dari cip, dan kini memperoleh sekitar 42% dan 54%. Beban seperti gim turun dari 67 menjadi 58 bingkai per detik ketika berdampingan dengan program ringan, dan itulah harga dari pembagian tersebut.
 
 Pengaruhnya dalam pemakaian sehari-hari kemungkinan lebih kecil. Dalam sebuah rekaman pemakaian seperti itu, Android mengaitkan 22 dari 216 pembaruan layar yang terlewat dengan cip grafis.
 
@@ -97,8 +114,9 @@ Hal-hal berikut diperiksa pada komputer, sebagian besar dalam emulator QEMU deng
 
 - BBR v3 melewati semua fasenya, dan CAKE selalu dipasang kembali dengan benar selama 300 perubahan jaringan di bawah beban, dengan kebijakan keamanan ponsel diberlakukan.
 - Berkas pada penyimpanan UFS tiruan terbaca kembali dengan benar ketika penyimpanan itu tidur, ditangguhkan, dan diatur ulang, serta ketika penjadwal I/O diganti.
-- Pemeriksa penguncian (*lock*) milik kernel tidak menemukan masalah dalam kode jaringan dan penyimpanan yang baru.
-- Kode yang membagi cip grafis dijalankan terhadap simulasi cip tersebut, karena emulator tidak memilikinya.
+- Pemeriksa penguncian (*lock*) milik kernel tidak menemukan masalah dalam kode jaringan, penyimpanan, dan memori yang baru.
+- Program-program yang secara keseluruhan memerlukan lebih banyak memori daripada yang tersedia menemukan datanya tidak berubah setelah dikompresi dan dibaca kembali, sementara multi-gen LRU dimatikan dan dinyalakan.
+- Kode yang menjadwalkan cip grafis dijalankan terhadap simulasi cip tersebut, karena emulator tidak memilikinya.
 - Ke-12 modul driver dalam firmware OPPO `CPH2217_11_F.72`, termasuk modul untuk Wi-Fi, Bluetooth, GPS, dan radio FM, mengharapkan versi simbol yang sama dengan yang dimiliki kernel.
 
 Kernel tersebut kemudian dijalankan pada sebuah CPH2217 dengan build `CPH2217_11_F.72`, dan hal-hal berikut diperiksa pada ponsel.
@@ -106,7 +124,9 @@ Kernel tersebut kemudian dijalankan pada sebuah CPH2217 dengan build `CPH2217_11
 - Android menyala sepenuhnya, flow dan BBR aktif, dan CAKE aktif pada Wi-Fi serta data seluler.
 - Wi-Fi berfungsi, kedua kartu SIM terdaftar pada LTE, dan modul driver yang dimuat sama dengan yang dimuat pada kernel OPPO.
 - Dengan Kyber, 16 berkas berukuran 32 MB ditulis dan dibaca kembali dari penyimpanan tanpa kesalahan.
+- Multi-gen LRU dimatikan dan dinyalakan ketika aplikasi-aplikasi dibuka.
 - Cip grafis melaporkan awal dan akhir setiap pekerjaan, dan tidak ada laporan yang hilang.
+- Gim dan video berjalan tanpa *crash* atau suara yang tersendat.
 - Tidak ada *crash* dan tidak ada kesalahan penyimpanan atau cip grafis yang tercatat.
 
 Daya tahan baterai, suhu dalam waktu yang lebih lama, dan kestabilan selama berhari-hari belum diuji. Fungsi lain pada ponsel telah diuji dengan flow-cpusched-reno5f, seperti tercantum dalam [README-nya](https://github.com/galpt/flow-cpusched-reno5f/blob/main/README_id_ID.md#verifikasi), dan tidak semuanya diuji lagi dengan kernel ini.
@@ -133,8 +153,16 @@ Android hanya mengizinkan shell root untuk menggunakan pengaturan di bawah ini. 
 | `/proc/sys/kernel/sched_flow` | 1 untuk flow, dan 0 untuk penjadwal CPU bawaan |
 | `/sys/module/autoshape/parameters/rate_mbit` | Batas CAKE dalam Mbit/s untuk setiap arah, dan 0 untuk tanpa pembatasan. Nilai ini digunakan saat ponsel berikutnya tersambung ke jaringan. |
 | `/sys/block/<perangkat>/queue/scheduler` | Penjadwal I/O sebuah perangkat penyimpanan |
+| `/sys/kernel/mm/lru_gen/enabled` | 7 untuk multi-gen LRU, dan 0 untuk dua daftar |
 
-Batas CAKE juga dapat ditetapkan pada baris perintah kernel, sebagai `autoshape.rate_mbit`. Pembagian cip grafis tidak memiliki pengaturan. Statistik flow dijelaskan dalam [README flow-cpusched-reno5f](https://github.com/galpt/flow-cpusched-reno5f/blob/main/README_id_ID.md#statistik).
+Batas CAKE juga dapat ditetapkan pada baris perintah kernel, sebagai `autoshape.rate_mbit`. Penjadwalan cip grafis tidak memiliki pengaturan. Statistik flow dijelaskan dalam [README flow-cpusched-reno5f](https://github.com/galpt/flow-cpusched-reno5f/blob/main/README_id_ID.md#statistik).
+
+Android memiliki pengaturannya sendiri untuk multi-gen LRU, yang berfungsi tanpa akses root dan tetap berlaku setelah ponsel dimulai ulang:
+
+```sh
+adb shell device_config put mglru_native lru_gen_config none   # mati
+adb shell device_config put mglru_native lru_gen_config all    # nyala
+```
 
 ## Rancangan
 
@@ -169,11 +197,25 @@ Kyber membatasi berapa banyak permintaan yang menunggu di penyimpanan pada saat 
 
 Tiga *patch* membawa bagian yang kurang dari versi Linux yang lebih baru, yaitu manajemen daya untuk blk-mq, versi Kyber yang bekerja dengan persentil, dan cara yang lebih aman untuk menyelesaikan permintaan. *Patch* keempat mengalihkan driver UFS. Penyimpanan yang tidak menggunakan blk-mq memperoleh penjadwal deadline sebagai pengganti CFQ.
 
-### Pembagian cip grafis secara adil
+### Multi-gen LRU
+
+Ketika memori hampir habis, kernel harus memilih halaman mana yang akan dibuang atau dikompresi. Kernel OPPO menggunakan sebuah daftar aktif dan sebuah daftar tidak aktif untuk hal ini. [Multi-gen LRU](https://docs.kernel.org/admin-guide/mm/multigen_lru.html) mengelompokkan halaman ke dalam beberapa generasi menurut kapan terakhir kali digunakan, dan mengetahui penggunaannya dengan membaca tabel halaman, yang memerlukan lebih sedikit waktu CPU.
+
+Kodenya ditulis untuk versi Linux yang lebih baru, dan berasal dari sebuah [port ke Linux 4.19](https://github.com/LrkSeraph/xiaomi_pipa_sm8250_kernel) yang tetap kompatibel dengan modul driver tertutup. Beberapa kesalahan di dalamnya diperbaiki untuk kernel ini, dan disebutkan dalam *patch*-nya.
+
+Sebuah *patch* terpisah memperbaiki kesalahan Linux 4.19 pada memori terkompresi. Salinan terkompresi sebuah halaman dibebaskan segera setelah dibaca satu kali, sehingga program kedua yang membaca halaman yang sama pada saat itu dapat menerima nol, bukan datanya.
+
+### Flow untuk cip grafis
 
 Cip grafis PowerVR dijadwalkan oleh firmware-nya sendiri, yang bersifat tertutup. Program dengan prioritas yang sama bergiliran per pekerjaan, sehingga program dengan pekerjaan yang panjang memperoleh sebagian besar waktu. Firmware tersebut memang menyela sebuah pekerjaan demi pekerjaan lain dengan prioritas yang lebih tinggi, dan dapat melaporkan kapan setiap pekerjaan dimulai dan berakhir.
 
-Driver ini menggunakan keduanya. Driver mencatat waktu yang diperoleh setiap program pada cip, dan memberikan prioritas rendah kepada program yang memperoleh lebih dari rata-rata. Pencatatannya mengikuti kebijakan *fair* dari [penjadwal DRM](https://blogs.igalia.com/tursulin/fair-er-drm-gpu-scheduler/) di Linux 7.4, yang membandingkan dengan waktu terkecil, bukan rata-rata. Rata-rata dipilih karena cip ini hanya menyisakan dua tingkat untuk digunakan, dan tanpa itu tiga program yang sibuk terbagi tidak merata dalam simulasi. Program yang meminta prioritas tinggi atau rendah sendiri tidak diubah.
+Driver ini menggunakan keduanya. Driver mengukur berapa lama pekerjaan setiap program berjalan pada cip, dan rumus-rumus flow mengubahnya menjadi tingkat kekritisan latensi dan tenggat, seperti untuk tugas pada CPU. Cip ini memiliki tiga prioritas untuk menyatakan hasilnya:
+
+- Prioritas tinggi diberikan kepada program yang sering memerlukan cip, tetapi hanya sebentar. Semuanya secara keseluruhan dapat menggunakan hingga 10 ms, agar tidak menahan antarmuka sistem.
+- Prioritas rendah diberikan kepada program yang tenggatnya lebih lambat daripada rata-rata program lain.
+- Prioritas sedang diberikan kepada sisanya.
+
+Program yang meminta prioritas tinggi atau rendah sendiri tidak diubah.
 
 ## Membangun dari kode sumber
 
@@ -211,7 +253,10 @@ Setiap *patch* diawali dengan keterangan tentang apa yang diubahnya dan dari man
 | `0011` | Penjadwal deadline untuk penyimpanan tanpa blk-mq | Proyek ini |
 | `0012`–`0014` | Manajemen daya untuk blk-mq, Kyber yang lebih baru, dan penyelesaian permintaan yang lebih aman | Linux |
 | `0015` | blk-mq dan Kyber untuk penyimpanan UFS | Proyek ini |
-| `0016` | Pembagian cip grafis secara adil | Proyek ini, mengikuti penjadwal DRM milik Linux |
+| `0016` | Flow untuk cip grafis | Proyek ini |
+| `0017` | Data yang benar ketika memori terkompresi dibaca dua kali sekaligus | Linux |
+| `0018` | Penguncian yang lebih aman ketika sebuah CPU dinyalakan | Proyek ini |
+| `0019` | Multi-gen LRU | Linux, melalui sebuah [port ke Linux 4.19](https://github.com/LrkSeraph/xiaomi_pipa_sm8250_kernel), dengan perbaikan dari proyek ini |
 | `vendor/0001`, `vendor/0002` | Tegangan pengisian daya dan panel sentuh, seperti pada kernel OPPO | flow-cpusched-reno5f |
 
 *Patch* dari flow-cpusched-reno5f dijelaskan dalam README-nya, pada bagian [Modul driver](https://github.com/galpt/flow-cpusched-reno5f/blob/main/README_id_ID.md#modul-driver), [Pengisian daya dan panel sentuh](https://github.com/galpt/flow-cpusched-reno5f/blob/main/README_id_ID.md#pengisian-daya-dan-panel-sentuh), dan [Driver grafis](https://github.com/galpt/flow-cpusched-reno5f/blob/main/README_id_ID.md#driver-grafis).
@@ -235,7 +280,8 @@ Alur kerja tersebut juga melampirkan `ultra-kernel-reno5f-source.tar.xz`, yang d
 - Kernel ini baru dijalankan pada satu ponsel.
 - Koneksi yang lebih cepat dari 200 Mbit/s diperlambat hingga batas ini. Opsi `conservative` menghitung lebih banyak bita untuk setiap paket daripada yang dikirim, sehingga sekitar 85% dari batas tersebut tersisa untuk data. Pada koneksi yang lebih lambat, paket menunggu di luar ponsel, misalnya di router, tempat CAKE tidak dapat mengurutkannya.
 - BBR v3 melambat ketika lebih dari sekitar 2% paket hilang, sehingga unggahan pada sinyal yang buruk dapat lebih lambat daripada dengan BBR versi pertama.
-- Ketika sebuah program berat mulai menggambar, program lain dapat menunggu cip grafis selama 0,2–0,3 detik satu kali, karena program berat itu baru memperoleh prioritas rendah mulai dari pekerjaan berikutnya.
+- Ketika sebuah program berat mulai menggambar, program lain dapat menunggu cip grafis selama 0,1–0,2 detik satu kali, karena program berat itu baru memperoleh prioritas rendah mulai dari pekerjaan berikutnya.
+- Android menutup sedikit lebih banyak aplikasi yang menganggur di latar belakang dengan multi-gen LRU daripada tanpanya. Kasusnya terlalu sedikit untuk mengetahui apakah hal ini lebih dari sekadar kebetulan.
 - Cara OPPO mengutamakan permintaan penyimpanan dari aplikasi tertentu sebagian besar ditulis untuk sistem permintaan yang lebih lama, dan pengaruhnya mungkin berkurang dengan Kyber.
 - [Keterbatasan flow-cpusched-reno5f](https://github.com/galpt/flow-cpusched-reno5f/blob/main/README_id_ID.md#keterbatasan) yang menyangkut flow, pengisian daya, dan panel sentuh juga berlaku di sini. Flow membiarkan CPU berjalan pada frekuensi yang lebih tinggi ketika menganggur, yang dapat mengurangi daya tahan baterai dan menimbulkan panas.
 
@@ -245,6 +291,7 @@ Alur kerja tersebut juga melampirkan `ultra-kernel-reno5f-source.tar.xz`, yang d
 - [BBR](https://github.com/google/bbr), kontrol kongesti buatan Google
 - [CAKE](https://www.bufferbloat.net/projects/codel/wiki/Cake/) di situs web proyek Bufferbloat
 - [Kyber](https://docs.kernel.org/block/kyber-iosched.html) dalam dokumentasi kernel Linux
+- [Multi-gen LRU](https://docs.kernel.org/admin-guide/mm/multigen_lru.html) dalam dokumentasi kernel Linux
 
 ## Lisensi
 
